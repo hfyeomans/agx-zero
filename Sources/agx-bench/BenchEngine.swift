@@ -557,7 +557,7 @@ final class BenchEngine {
         let mul = Float(0.0009765625)
         let step = Float(1.25)
         let add = Float(0.125)
-        var x = Float(tid) * mul + scale
+        let x = Float(tid) * mul + scale
         var a0 = x
         var a1 = x + Float(1)
         var a2 = x + Float(2)
