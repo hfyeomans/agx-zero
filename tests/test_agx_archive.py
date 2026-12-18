@@ -599,14 +599,20 @@ class ArchiveTests(unittest.TestCase):
         self.assertEqual(main.section_offset, 8)
 
     def test_image_budget_stops_a_runaway_walk(self) -> None:
-        built = nested_archive(bytes(range(32)))
-        with self.assertRaises(agx.ArchiveError) as caught:
+        code = bytes(range(32))
+        built = nested_archive(code)
+        with self.assertRaises(agx.ImageBudgetExceeded) as caught:
             agx.parse(built.data, max_images=2)
         self.assertIn("Mach-O images", str(caught.exception))
         self.assertEqual(
             agx.parse(built.data, max_images=8).select_code(symbol="_agc.main", index=0).data,
-            bytes(range(32)),
+            code,
         )
+        # A preamble puts the inner image at a non-zero section offset. The
+        # scanner must not treat the budget error as a malformed candidate.
+        padded = nested_archive(code, preamble=b"\x00" * 8)
+        with self.assertRaises(agx.ImageBudgetExceeded):
+            agx.parse(padded.data, max_images=2)
 
     def test_extract_refuses_to_replace_its_input(self) -> None:
         built = nested_archive(bytes(range(32)))

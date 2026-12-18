@@ -104,6 +104,10 @@ class ArchiveError(Exception):
     """The file is truncated, inconsistent, or the patch does not fit."""
 
 
+class ImageBudgetExceeded(ArchiveError):
+    """The walk hit the Mach-O image cap. Callers must not treat this as a bad candidate."""
+
+
 class _ImageBudget:
     """Caps how many Mach-O images one parse will walk.
 
@@ -120,7 +124,7 @@ class _ImageBudget:
     def charge(self) -> None:
         self.used += 1
         if self.used > self.limit:
-            raise ArchiveError(
+            raise ImageBudgetExceeded(
                 f"refusing to parse more than {self.limit} Mach-O images"
             )
 
@@ -286,6 +290,8 @@ def _parse_fat(data: bytes, endian: str, fat64: bool, budget: _ImageBudget) -> l
         if slice_size >= 4:
             try:
                 image = _parse_macho(data, base=slice_off, limit=end, depth=0, budget=budget)
+            except ImageBudgetExceeded:
+                raise
             except ArchiveError as exc:
                 if claimed_gpu or _looks_like_macho(data, slice_off):
                     raise ArchiveError(f"slice[{i}] at 0x{slice_off:x}: {exc}") from exc
@@ -606,6 +612,8 @@ def _attach_embedded(data: bytes, sec: Section, depth: int, budget: _ImageBudget
             image = _parse_macho(
                 data, base=abs_off, limit=payload_end, depth=depth + 1, budget=budget
             )
+        except ImageBudgetExceeded:
+            raise
         except ArchiveError as exc:
             if local == 0:
                 raise ArchiveError(

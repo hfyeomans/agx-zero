@@ -108,7 +108,7 @@ sequenceDiagram
 
 The reason this is possible on stock macOS is that the archive is a Mach-O container of shader binaries, and the inner instruction bytes are not covered by a cryptographic signature check. That is the layout the public extractors already treat as ordinary file bytes, and it is the property Phase 1 re-checks on this M4 Max. It is not a documented compiler feature. Treat it as an observed property of the container.
 
-The safe control is a round trip: `extract`, then `patch --code` of those same bytes, then `run --archive --verify`. The file is the same length, the load commands are untouched, and the GPU output matches a fresh compile. The proof is smaller. Compile the add kernel twice, once with `1.0f` and once with `2.0f`. Diff. The bytes that flipped are the immediate. Patch only those, reload under the miss flag, and require `--verify --expect-add 2` to pass. If the output does not change, the patch did not execute, and the journal says so.
+The safe control is a round trip: `extract`, then `patch --code` of those same bytes, then `run --archive --verify`. The file is the same length, the load commands are untouched, and the GPU output matches a fresh compile. The proof is smaller. Compile the add kernel twice, once with `1.0f` and once with `2.0f`. Diff. The bytes that flipped are candidates for the immediate: some bits of a field can stay put, and the compiler can move other bytes at the same time. Patch one candidate, reload under the miss flag, and require `--verify --expect-add 2`. A pass means that edit changed the numeric result. An unchanged result means the experiment failed. It does not, by itself, say whether the GPU fetched the edited bytes or whether the candidate was the wrong field. A second constant, such as `3.0f`, is what separates the field from a coincidence. Record an encoding only after more than one constant agrees.
 
 A patch longer than `__TEXT,__text` is refused. Growing the section would slide every later offset, including the symbol table, and the Mach-O would lie. A shorter patch is padded in place to the original length. A random byte inside a real encoding can fault the process. The experiments stay inside a diff we can explain.
 
@@ -204,7 +204,7 @@ The method is a controlled diff.
 2. Change one thing in the source.
 3. `dump-archive` both, `extract` both, `diff` the `__TEXT,__text` bytes.
 4. The bytes that moved are the effect of that one change, including a prologue change if the change added a buffer.
-5. When the moved bytes include an immediate, change only the immediate and diff again. Bytes that stay are the opcode. Bytes that flip are the field.
+5. When the moved bytes may include an immediate, change only the literal and diff again. Bytes that flip are candidates. Bytes that stay can still be part of the field. A second literal is what makes the split convincing.
 6. Patch the field, reload with `failOnBinaryArchiveMiss`, and `--verify --expect-add 2`. The GPU result has to move, or we have not learned an encoding. We have learned that something else is going on.
 
 `probe_noop` against `probe_add_const` is step 3 with a coarse input. The add kernel has device loads and a store. Expect a large diff. That diff is still the right first artifact, because it proves the extractor is pointed at the shader and not at a header. The fine experiment is `+ 1.0f` against `+ 2.0f`, which should be a small diff in a field we can name after we see it.
