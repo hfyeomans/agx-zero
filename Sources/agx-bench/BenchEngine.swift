@@ -54,7 +54,7 @@ enum BenchReport {
             lines.append("problem_size: \(report.logical)")
             lines.append("work_threads: \(report.workThreads)")
             lines.append("dispatched_threads: \(report.dispatched)")
-            if report.name == "gemv_fp16" {
+            if report.name.hasPrefix("gemv_") {
                 lines.append("rows: \(report.rows)")
                 lines.append("cols: \(report.cols)")
             }
@@ -177,7 +177,8 @@ func percentile(_ sorted: [Double], _ p: Double) -> Double {
 final class BenchEngine {
     static let suite = ["vec_add", "fma_throughput", "mem_copy", "gemv_fp16"]
     static let knownKernels = [
-        "probe_noop", "probe_add_const", "vec_add", "fma_throughput", "mem_copy", "gemv_fp16",
+        "probe_noop", "probe_add_const", "vec_add", "fma_throughput", "mem_copy",
+        "gemv_fp16", "gemv_fp16_simd", "gemv_fp16_multirow", "gemv_fp16_tuned",
     ]
     static let fmaIterations = 64
     static let fmaFlopsPerThread = 4 * fmaIterations * 2
@@ -515,40 +516,38 @@ final class BenchEngine {
             return "pass (\(work.elements)/\(work.elements) exact)"
         case .gemv:
             let y = readHalf(buffers[2], count: work.rows)
-            let full = work.rows * work.cols <= 1_048_576
-            var rowsToCheck: [Int] = []
-            if full {
-                rowsToCheck = Array(0..<work.rows)
-            } else {
-                let samples = min(16, work.rows)
-                for sample in 0..<samples {
-                    rowsToCheck.append(sample * (work.rows - 1) / max(samples - 1, 1))
+            let xVals = (0..<work.cols).map { Float(Float16(gemvValue($0 + 3))) }
+            let periodVals = (0..<17).map { Float(Float16(Float($0 - 8) / Float(8))) }
+            // Since gemvValue(base + col) depends only on (base + col) % 17, precompute
+            // the 17 possible dot products for phase = base % 17 (exact for all rows!).
+            var phaseDot = [Float](repeating: 0, count: 17)
+            for phase in 0..<17 {
+                var acc: Float = 0
+                var idx = phase
+                for col in 0..<work.cols {
+                    acc += periodVals[idx] * xVals[col]
+                    idx += 1
+                    if idx == 17 { idx = 0 }
                 }
+                phaseDot[phase] = Float(Float16(acc))
             }
             var maxError: Float = 0
-            for row in rowsToCheck {
-                var acc: Float = 0
-                let base = row * work.cols
-                for col in 0..<work.cols {
-                    let a = Float(Float16(gemvValue(base + col)))
-                    let x = Float(Float16(gemvValue(col + 3)))
-                    acc += a * x
-                }
-                let expect = Float(Float16(acc))
+            for row in 0..<work.rows {
+                let expect = phaseDot[(row * work.cols) % 17]
                 let value = y[row]
                 if !value.isFinite || !expect.isFinite {
-                    throw BenchError("verify gemv_fp16 row \(row): gpu \(value) expected \(expect)")
+                    throw BenchError("verify gemv row \(row): gpu \(value) expected \(expect)")
                 }
                 let error = abs(value - expect)
                 maxError = max(maxError, error)
                 let limit = max(Float(0.02), Float(0.002) * abs(expect))
                 if error > limit {
-                    throw BenchError("verify gemv_fp16 row \(row): gpu \(value) expected \(expect)")
+                    throw BenchError("verify gemv row \(row): gpu \(value) expected \(expect)")
                 }
             }
             return String(
                 format: "pass (%d/%d rows, max abs %.3g)",
-                rowsToCheck.count, work.rows, Double(maxError)
+                work.rows, work.rows, Double(maxError)
             )
         }
     }
@@ -700,7 +699,7 @@ final class BenchEngine {
                 bytes: try product(elements, 8, "mem_copy bytes"), flops: 0,
                 formula: "bytes = 2 * elements * 4; threads = elements / 4"
             )
-        case "gemv_fp16":
+        case "gemv_fp16", "gemv_fp16_simd", "gemv_fp16_multirow", "gemv_fp16_tuned":
             let cells = try product(rows, cols, "rows*cols")
             let weightBytes = try product(cells, 2, "gemv weight bytes")
             let vectorBytes = try product(cols, 2, "gemv vector bytes")
@@ -710,9 +709,20 @@ final class BenchEngine {
             if trafficOverflow || bytesOverflow {
                 throw BenchError("gemv byte count does not fit in a host integer")
             }
+            let logicalThreads: Int
+            switch name {
+            case "gemv_fp16":
+                logicalThreads = rows
+            case "gemv_fp16_simd", "gemv_fp16_tuned":
+                logicalThreads = try product(rows, 32, "\(name) threads")
+            case "gemv_fp16_multirow":
+                logicalThreads = try product((rows + 3) / 4, 32, "gemv_fp16_multirow threads")
+            default:
+                logicalThreads = rows
+            }
             return Work(
                 kind: .gemv, elements: rows, rows: rows, cols: cols,
-                logicalThreads: rows, paramCount: rows,
+                logicalThreads: logicalThreads, paramCount: rows,
                 bytes: bytes,
                 flops: try product(cells, 2, "gemv flops"),
                 formula: "flops = 2 * rows * cols; bytes = 2 * (rows * cols + cols + rows)"

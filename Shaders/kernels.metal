@@ -126,3 +126,177 @@ kernel void gemv_fp16(
     }
     y[row] = half(acc);
 }
+
+// -----------------------------------------------------------------------------
+// Phase 2: FP16 GEMV Optimization Race (M4 Max / G16)
+// -----------------------------------------------------------------------------
+
+// v1: 1 SIMDgroup (32 lanes) per row, coalesced half4 (64-bit) loads along K,
+// FP32 accumulation, simd_sum reduction.
+// Launch: logicalThreads = rows * 32.
+kernel void gemv_fp16_simd(
+    device const half* A [[buffer(0)]],
+    device const half* x [[buffer(1)]],
+    device half* y [[buffer(2)]],
+    constant DispatchParams& params [[buffer(3)]],
+    uint tid [[thread_position_in_grid]]
+) {
+    const uint row = tid >> 5;
+    const uint lane = tid & 31u;
+    if (row >= params.rows) {
+        return;
+    }
+    const uint K = params.cols;
+    const uint K4 = K >> 2;
+    const device half* rowp = A + ulong(row) * ulong(K);
+    const device half4* row4 = (const device half4*)rowp;
+    const device half4* x4 = (const device half4*)x;
+
+    float acc = 0.0f;
+    for (uint k = lane; k < K4; k += 32u) {
+        acc += dot(float4(row4[k]), float4(x4[k]));
+    }
+    const uint tailStart = K4 << 2;
+    for (uint k = tailStart + lane; k < K; k += 32u) {
+        acc += float(rowp[k]) * float(x[k]);
+    }
+    acc = simd_sum(acc);
+    if (lane == 0u) {
+        y[row] = half(acc);
+    }
+}
+
+// v2: 1 SIMDgroup computes 4 rows in parallel, reusing loaded x half4 values in
+// registers across all 4 rows.
+// Launch: logicalThreads = ((rows + 3) / 4) * 32.
+kernel void gemv_fp16_multirow(
+    device const half* A [[buffer(0)]],
+    device const half* x [[buffer(1)]],
+    device half* y [[buffer(2)]],
+    constant DispatchParams& params [[buffer(3)]],
+    uint tid [[thread_position_in_grid]]
+) {
+    const uint sg = tid >> 5;
+    const uint lane = tid & 31u;
+    const uint base_row = sg * 4u;
+    if (base_row >= params.rows) {
+        return;
+    }
+    const uint K = params.cols;
+    const uint K4 = K >> 2;
+    const ulong K64 = ulong(K);
+    const device half4* x4 = (const device half4*)x;
+
+    if ((base_row + 3u) < params.rows) {
+        const device half* r0 = A + ulong(base_row) * K64;
+        const device half* r1 = r0 + K64;
+        const device half* r2 = r0 + 2ul * K64;
+        const device half* r3 = r0 + 3ul * K64;
+        const device half4* r0_4 = (const device half4*)r0;
+        const device half4* r1_4 = (const device half4*)r1;
+        const device half4* r2_4 = (const device half4*)r2;
+        const device half4* r3_4 = (const device half4*)r3;
+
+        float acc0 = 0.0f;
+        float acc1 = 0.0f;
+        float acc2 = 0.0f;
+        float acc3 = 0.0f;
+
+        for (uint k = lane; k < K4; k += 32u) {
+            float4 xv = float4(x4[k]);
+            acc0 += dot(float4(r0_4[k]), xv);
+            acc1 += dot(float4(r1_4[k]), xv);
+            acc2 += dot(float4(r2_4[k]), xv);
+            acc3 += dot(float4(r3_4[k]), xv);
+        }
+        const uint tailStart = K4 << 2;
+        for (uint k = tailStart + lane; k < K; k += 32u) {
+            float xv = float(x[k]);
+            acc0 += float(r0[k]) * xv;
+            acc1 += float(r1[k]) * xv;
+            acc2 += float(r2[k]) * xv;
+            acc3 += float(r3[k]) * xv;
+        }
+        acc0 = simd_sum(acc0);
+        acc1 = simd_sum(acc1);
+        acc2 = simd_sum(acc2);
+        acc3 = simd_sum(acc3);
+        if (lane == 0u) {
+            y[base_row + 0u] = half(acc0);
+            y[base_row + 1u] = half(acc1);
+            y[base_row + 2u] = half(acc2);
+            y[base_row + 3u] = half(acc3);
+        }
+    } else {
+        for (uint r = base_row; r < params.rows; ++r) {
+            const device half* rp = A + ulong(r) * K64;
+            const device half4* rp4 = (const device half4*)rp;
+            float acc = 0.0f;
+            for (uint k = lane; k < K4; k += 32u) {
+                acc += dot(float4(rp4[k]), float4(x4[k]));
+            }
+            const uint tailStart = K4 << 2;
+            for (uint k = tailStart + lane; k < K; k += 32u) {
+                acc += float(rp[k]) * float(x[k]);
+            }
+            acc = simd_sum(acc);
+            if (lane == 0u) {
+                y[r] = half(acc);
+            }
+        }
+    }
+}
+
+// v3: 1 SIMDgroup per row, 4x unrolled coalesced half4 (64-bit) loads along K
+// (4 independent 256-byte SIMDgroup loads per iteration, 1 scalar FP32
+// accumulator to keep register pressure low and G16 occupancy maximal).
+// Launch: logicalThreads = rows * 32.
+kernel void gemv_fp16_tuned(
+    device const half* A [[buffer(0)]],
+    device const half* x [[buffer(1)]],
+    device half* y [[buffer(2)]],
+    constant DispatchParams& params [[buffer(3)]],
+    uint tid [[thread_position_in_grid]]
+) {
+    const uint row = tid >> 5;
+    const uint lane = tid & 31u;
+    if (row >= params.rows) {
+        return;
+    }
+    const uint K = params.cols;
+    const uint K4 = K >> 2;
+    const device half* rowp = A + ulong(row) * ulong(K);
+    const device half4* row4 = (const device half4*)rowp;
+    const device half4* x4 = (const device half4*)x;
+
+    float acc = 0.0f;
+    uint k = lane;
+    for (; k + 96u < K4; k += 128u) {
+        half4 w0 = row4[k];
+        half4 w1 = row4[k + 32u];
+        half4 w2 = row4[k + 64u];
+        half4 w3 = row4[k + 96u];
+        half4 x0 = x4[k];
+        half4 x1 = x4[k + 32u];
+        half4 x2 = x4[k + 64u];
+        half4 x3 = x4[k + 96u];
+        acc += dot(float4(w0), float4(x0))
+             + dot(float4(w1), float4(x1))
+             + dot(float4(w2), float4(x2))
+             + dot(float4(w3), float4(x3));
+    }
+    for (; k < K4; k += 32u) {
+        acc += dot(float4(row4[k]), float4(x4[k]));
+    }
+    const uint tailStart = K4 << 2;
+    if (tailStart < K) {
+        for (uint t = tailStart + lane; t < K; t += 32u) {
+            acc += float(rowp[t]) * float(x[t]);
+        }
+    }
+    acc = simd_sum(acc);
+    if (lane == 0u) {
+        y[row] = half(acc);
+    }
+}
+
