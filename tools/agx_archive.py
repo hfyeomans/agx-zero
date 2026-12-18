@@ -97,10 +97,32 @@ MAX_NFAT = 64
 MAX_NCMDS = 4096
 MAX_NSECTS = 256
 MAX_NSYMS = 100_000
+MAX_IMAGES = 4096
 
 
 class ArchiveError(Exception):
     """The file is truncated, inconsistent, or the patch does not fit."""
+
+
+class _ImageBudget:
+    """Caps how many Mach-O images one parse will walk.
+
+    A container section can embed another image that itself has container
+    sections. Depth alone does not bound that fan-out.
+    """
+
+    def __init__(self, limit: int) -> None:
+        if limit < 1:
+            raise ArchiveError("image budget must be at least 1")
+        self.limit = limit
+        self.used = 0
+
+    def charge(self) -> None:
+        self.used += 1
+        if self.used > self.limit:
+            raise ArchiveError(
+                f"refusing to parse more than {self.limit} Mach-O images"
+            )
 
 
 @dataclass(slots=True)
@@ -227,7 +249,7 @@ def load(path: Path) -> Archive:
     return parse(data)
 
 
-def _parse_fat(data: bytes, endian: str, fat64: bool) -> list[FatSlice]:
+def _parse_fat(data: bytes, endian: str, fat64: bool, budget: _ImageBudget) -> list[FatSlice]:
     nfat = _u32_at(data, 4, endian, len(data), "fat nfat_arch")
     if nfat < 1 or nfat > MAX_NFAT:
         raise ArchiveError(f"nfat_arch {nfat} is outside 1..{MAX_NFAT}")
@@ -263,7 +285,7 @@ def _parse_fat(data: bytes, endian: str, fat64: bool) -> list[FatSlice]:
         image: MachImage | None = None
         if slice_size >= 4:
             try:
-                image = _parse_macho(data, base=slice_off, limit=end, depth=0)
+                image = _parse_macho(data, base=slice_off, limit=end, depth=0, budget=budget)
             except ArchiveError as exc:
                 if claimed_gpu or _looks_like_macho(data, slice_off):
                     raise ArchiveError(f"slice[{i}] at 0x{slice_off:x}: {exc}") from exc
@@ -295,9 +317,12 @@ def _looks_like_macho(data: bytes, off: int) -> bool:
     return word in MACHO_BY_LE_WORD
 
 
-def _parse_macho(data: bytes, base: int, limit: int, depth: int) -> MachImage:
+def _parse_macho(
+    data: bytes, base: int, limit: int, depth: int, budget: _ImageBudget
+) -> MachImage:
     if depth > MAX_NESTING:
         raise ArchiveError(f"Mach-O nesting deeper than {MAX_NESTING}")
+    budget.charge()
     if base < 0 or limit > len(data) or base + 8 > limit:
         raise ArchiveError(f"truncated Mach-O at 0x{base:x}")
     word = struct.unpack_from("<I", data, base)[0]
@@ -365,11 +390,15 @@ def _parse_macho(data: bytes, base: int, limit: int, depth: int) -> MachImage:
                 raise ArchiveError("more than one LC_SYMTAB")
             sym_seen = True
             syms, sym_span = _parse_symtab(
-                data, base, limit, rel, cmdsize, endian, is64, u32, sections
+                data, base, limit, rel, cmdsize, endian, is64, u32
             )
             symbols.extend(syms)
             span = max(span, sym_span)
         rel += cmdsize
+
+    # LC_SYMTAB may precede the segment that defines n_sect. Bind symbols
+    # only after every section in this image is known.
+    _bind_symbols(symbols, sections)
 
     image = MachImage(
         base=base,
@@ -389,7 +418,7 @@ def _parse_macho(data: bytes, base: int, limit: int, depth: int) -> MachImage:
     )
     for sec in sections:
         if sec.segname == "__TEXT" and sec.sectname in CONTAINER_SECTIONS:
-            _attach_embedded(data, sec, depth)
+            _attach_embedded(data, sec, depth, budget)
     return image
 
 
@@ -501,7 +530,6 @@ def _parse_symtab(
     endian: str,
     is64: bool,
     u32,
-    sections: list[Section],
 ) -> tuple[list[Symbol], int]:
     if cmdsize < 24:
         raise ArchiveError("truncated LC_SYMTAB")
@@ -540,13 +568,6 @@ def _parse_symtab(
         if end < 0:
             raise ArchiveError(f"symbol {i} name is not NUL-terminated")
         name = strings[strx:end].decode("utf-8", errors="replace")
-        section_offset = None
-        section_name = None
-        if 1 <= n_sect <= len(sections):
-            sec = sections[n_sect - 1]
-            section_name = f"{sec.segname},{sec.sectname}"
-            if sec.size and sec.addr <= n_value < sec.addr + sec.size:
-                section_offset = n_value - sec.addr
         symbols.append(
             Symbol(
                 name=name,
@@ -554,14 +575,24 @@ def _parse_symtab(
                 n_sect=n_sect,
                 n_desc=n_desc,
                 n_value=n_value,
-                section_offset=section_offset,
-                section_name=section_name,
             )
         )
     return symbols, max(symoff + sym_bytes, stroff + strsize)
 
 
-def _attach_embedded(data: bytes, sec: Section, depth: int) -> None:
+def _bind_symbols(symbols: list[Symbol], sections: list[Section]) -> None:
+    for sym in symbols:
+        sym.section_offset = None
+        sym.section_name = None
+        if not 1 <= sym.n_sect <= len(sections):
+            continue
+        sec = sections[sym.n_sect - 1]
+        sym.section_name = f"{sec.segname},{sec.sectname}"
+        if sec.size and sec.addr <= sym.n_value < sec.addr + sec.size:
+            sym.section_offset = sym.n_value - sec.addr
+
+
+def _attach_embedded(data: bytes, sec: Section, depth: int, budget: _ImageBudget) -> None:
     if sec.zerofill or sec.size < 4:
         return
     payload_end = sec.file_offset + sec.size
@@ -572,7 +603,9 @@ def _attach_embedded(data: bytes, sec: Section, depth: int) -> None:
             local += 4
             continue
         try:
-            image = _parse_macho(data, base=abs_off, limit=payload_end, depth=depth + 1)
+            image = _parse_macho(
+                data, base=abs_off, limit=payload_end, depth=depth + 1, budget=budget
+            )
         except ArchiveError as exc:
             if local == 0:
                 raise ArchiveError(
@@ -657,13 +690,14 @@ def _fill_blobs(data: bytes, slices: list[FatSlice]) -> list[CodeBlob]:
     return _collect_blobs_from_file(data, slices)
 
 
-def parse(data: bytes) -> Archive:  # noqa: F811 — defined once the filler exists
+def parse(data: bytes, max_images: int = MAX_IMAGES) -> Archive:
     if len(data) < 8:
         raise ArchiveError("truncated: file is too small to be a Mach-O or fat archive")
+    budget = _ImageBudget(max_images)
     le_word = struct.unpack_from("<I", data, 0)[0]
     if le_word in FAT_BY_LE_WORD:
         endian, fat64, canonical = FAT_BY_LE_WORD[le_word]
-        slices = _parse_fat(data, endian, fat64)
+        slices = _parse_fat(data, endian, fat64, budget)
         blobs = _fill_blobs(data, slices)
         return Archive(
             data=data,
@@ -675,7 +709,7 @@ def parse(data: bytes) -> Archive:  # noqa: F811 — defined once the filler exi
             blobs=blobs,
         )
     if le_word in MACHO_BY_LE_WORD:
-        image = _parse_macho(data, base=0, limit=len(data), depth=0)
+        image = _parse_macho(data, base=0, limit=len(data), depth=0, budget=budget)
         slice_ = FatSlice(
             index=0,
             cputype=image.cputype,
@@ -1026,12 +1060,24 @@ def cmd_inspect(args: argparse.Namespace) -> int:
     return 0
 
 
+def _same_file(left: Path, right: Path) -> bool:
+    try:
+        return left.exists() and right.exists() and left.samefile(right)
+    except OSError:
+        return False
+
+
 def cmd_extract(args: argparse.Namespace) -> int:
     path = Path(args.archive)
+    out = Path(args.out)
+    if _same_file(path, out):
+        raise ArchiveError(
+            f"refusing to extract over the input archive {path}; "
+            "choose a different -o so the Mach-O is not replaced by raw bytes"
+        )
     arch = load(path)
     symbol, index = _selection_from_args(args)
     blob = arch.select_code(symbol=symbol, index=index)
-    out = Path(args.out)
     _write_out(out, blob.data)
     sys.stdout.write(
         f"extracted {len(blob.data)} bytes from file 0x{blob.file_offset:x} "
@@ -1168,7 +1214,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--pad",
         default="00",
         help="hex pattern used to pad a short --code (default: 00). "
-        "AGX trap padding used by the compiler is the 16-bit word 0008.",
+        "raw file bytes, repeated. The G13 trap word 0x0008 is the bytes 08 00, "
+        "which is --pad 0800. The default 00 does not assume that encoding.",
     )
     _add_select_args(patch_p)
     patch_p.set_defaults(func=cmd_patch)

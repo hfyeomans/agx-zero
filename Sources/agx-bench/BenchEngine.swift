@@ -207,12 +207,24 @@ final class BenchEngine {
         let archive = try device.makeBinaryArchive(descriptor: descriptor)
         let pipeline = makePipelineDescriptor(function: function, archives: [])
         try archive.addComputePipelineFunctions(descriptor: pipeline)
+        var isDirectory: ObjCBool = false
+        if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory), isDirectory.boolValue {
+            throw BenchError("refusing to write an archive over the directory \(url.path)")
+        }
         let parent = url.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
-        if FileManager.default.fileExists(atPath: url.path) {
-            try FileManager.default.removeItem(at: url)
+        let temp = parent.appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp")
+        do {
+            try archive.serialize(to: temp)
+            if FileManager.default.fileExists(atPath: url.path) {
+                _ = try FileManager.default.replaceItemAt(url, withItemAt: temp)
+            } else {
+                try FileManager.default.moveItem(at: temp, to: url)
+            }
+        } catch {
+            try? FileManager.default.removeItem(at: temp)
+            throw error
         }
-        try archive.serialize(to: url)
         let bytes = try Data(contentsOf: url).count
         let message = """
         wrote \(url.path) (\(bytes) bytes)
@@ -233,6 +245,7 @@ final class BenchEngine {
         iterations: Int,
         threadgroup: Int,
         scale: Float,
+        expectedAdd: Float,
         archive archiveURL: URL?,
         verify: Bool
     ) throws -> KernelReport {
@@ -260,10 +273,11 @@ final class BenchEngine {
             )
             source = "metal-compile"
         }
-        let plan = planLaunch(
+        let plan = try planLaunch(
             logical: work.logicalThreads,
             requested: threadgroup,
-            width: max(pipeline.threadExecutionWidth, 1)
+            width: max(pipeline.threadExecutionWidth, 1),
+            maxThreads: max(pipeline.maxTotalThreadsPerThreadgroup, 1)
         )
 
         let buffers = try makeBuffers(work: work, scale: scale)
@@ -275,7 +289,9 @@ final class BenchEngine {
         for _ in 0..<iterations {
             samples.append(try launch(pipeline: pipeline, buffers: buffers, plan: plan, record: true))
         }
-        let verified = verify ? try check(work: work, buffers: buffers, scale: scale) : "skipped"
+        let verified = verify
+            ? try check(work: work, buffers: buffers, scale: scale, expectedAdd: expectedAdd)
+            : "skipped"
         return KernelReport(
             name: kernel,
             source: source,
@@ -367,12 +383,27 @@ final class BenchEngine {
         return seconds * 1000.0
     }
 
-    private func planLaunch(logical: Int, requested: Int, width: Int) -> LaunchPlan {
+    private func planLaunch(
+        logical: Int, requested: Int, width: Int, maxThreads: Int
+    ) throws -> LaunchPlan {
         let quantum = max(width, 1)
-        let capped = min(max(requested, quantum), 1024)
+        if maxThreads < quantum {
+            throw BenchError(
+                "pipeline allows \(maxThreads) threads per threadgroup, below execution width \(quantum)"
+            )
+        }
+        let capped = min(max(requested, quantum), maxThreads)
         let threadgroup = max(quantum, (capped / quantum) * quantum)
         let count = max(logical, 1)
-        let grid = max(threadgroup, ((count + threadgroup - 1) / threadgroup) * threadgroup)
+        let (padded, padOverflow) = count.addingReportingOverflow(threadgroup - 1)
+        if padOverflow {
+            throw BenchError("dispatch grid does not fit in a host integer")
+        }
+        let groups = padded / threadgroup
+        let (grid, gridOverflow) = groups.multipliedReportingOverflow(by: threadgroup)
+        if gridOverflow {
+            throw BenchError("dispatch grid does not fit in a host integer")
+        }
         return LaunchPlan(logical: count, grid: grid, threadgroup: threadgroup)
     }
 
@@ -429,19 +460,22 @@ final class BenchEngine {
         }
     }
 
-    private func check(work: Work, buffers: [any MTLBuffer], scale: Float) throws -> String {
+    private func check(
+        work: Work, buffers: [any MTLBuffer], scale: Float, expectedAdd: Float
+    ) throws -> String {
         switch work.kind {
         case .noop:
             return "pass (completed)"
         case .addConst:
             let got = readFloats(buffers[1], count: work.elements)
             for index in 0..<work.elements {
-                let expect = Float(index) + 1
-                if got[index].bitPattern != expect.bitPattern {
-                    throw BenchError("verify probe_add_const index \(index): gpu \(got[index]) expected \(expect)")
+                let value = got[index]
+                let expect = Float(index) + expectedAdd
+                if !value.isFinite || value.bitPattern != expect.bitPattern {
+                    throw BenchError("verify probe_add_const index \(index): gpu \(value) expected \(expect)")
                 }
             }
-            return "pass (\(work.elements)/\(work.elements) exact)"
+            return "pass (\(work.elements)/\(work.elements) exact, addend \(expectedAdd))"
         case .vecAdd:
             let got = readFloats(buffers[2], count: work.elements)
             for index in 0..<work.elements {
@@ -456,8 +490,12 @@ final class BenchEngine {
             let sample = min(32, work.elements)
             var maxError: Float = 0
             for index in 0..<sample {
+                let value = got[index]
                 let expect = fmaReference(tid: index, scale: scale)
-                let error = abs(got[index] - expect)
+                if !value.isFinite || !expect.isFinite {
+                    throw BenchError("verify fma_throughput tid \(index): gpu \(value) expected \(expect)")
+                }
+                let error = abs(value - expect)
                 maxError = max(maxError, error)
                 let limit = max(Float(1e-4), Float(1e-5) * abs(expect))
                 if error > limit {
@@ -499,11 +537,15 @@ final class BenchEngine {
                     acc += a * x
                 }
                 let expect = Float(Float16(acc))
-                let error = abs(y[row] - expect)
+                let value = y[row]
+                if !value.isFinite || !expect.isFinite {
+                    throw BenchError("verify gemv_fp16 row \(row): gpu \(value) expected \(expect)")
+                }
+                let error = abs(value - expect)
                 maxError = max(maxError, error)
                 let limit = max(Float(0.02), Float(0.002) * abs(expect))
                 if error > limit {
-                    throw BenchError("verify gemv_fp16 row \(row): gpu \(y[row]) expected \(expect)")
+                    throw BenchError("verify gemv_fp16 row \(row): gpu \(value) expected \(expect)")
                 }
             }
             return String(
@@ -608,7 +650,18 @@ final class BenchEngine {
         return (0..<count).map { Float(Float16(bitPattern: pointer[$0])) }
     }
 
+    private func product(_ a: Int, _ b: Int, _ what: String) throws -> Int {
+        let (value, overflow) = a.multipliedReportingOverflow(by: b)
+        if overflow || value < 0 {
+            throw BenchError("\(what) does not fit in a host integer")
+        }
+        return value
+    }
+
     private func spec(for name: String, elements: Int, rows: Int, cols: Int) throws -> Work {
+        if elements > Int(UInt32.max) || rows > Int(UInt32.max) || cols > Int(UInt32.max) {
+            throw BenchError("dimension does not fit in a Metal uint")
+        }
         switch name {
         case "probe_noop":
             return Work(
@@ -620,21 +673,22 @@ final class BenchEngine {
             return Work(
                 kind: .addConst, elements: elements, rows: rows, cols: cols,
                 logicalThreads: elements, paramCount: elements,
-                bytes: elements * 8, flops: elements,
+                bytes: try product(elements, 8, "probe_add_const bytes"), flops: elements,
                 formula: "bytes = 2 * elements * 4; flops = elements"
             )
         case "vec_add":
             return Work(
                 kind: .vecAdd, elements: elements, rows: rows, cols: cols,
                 logicalThreads: elements, paramCount: elements,
-                bytes: elements * 12, flops: elements,
+                bytes: try product(elements, 12, "vec_add bytes"), flops: elements,
                 formula: "bytes = 3 * elements * 4; flops = elements"
             )
         case "fma_throughput":
             return Work(
                 kind: .fma, elements: elements, rows: rows, cols: cols,
                 logicalThreads: elements, paramCount: elements,
-                bytes: elements * 4, flops: elements * Self.fmaFlopsPerThread,
+                bytes: try product(elements, 4, "fma bytes"),
+                flops: try product(elements, Self.fmaFlopsPerThread, "fma flops"),
                 formula: "flops = elements * 4 chains * 64 * 2; bytes = elements * 4 (store only)"
             )
         case "mem_copy":
@@ -645,18 +699,24 @@ final class BenchEngine {
             return Work(
                 kind: .copy, elements: elements, rows: rows, cols: cols,
                 logicalThreads: vectors, paramCount: vectors,
-                bytes: elements * 8, flops: 0,
+                bytes: try product(elements, 8, "mem_copy bytes"), flops: 0,
                 formula: "bytes = 2 * elements * 4; threads = elements / 4"
             )
         case "gemv_fp16":
-            let weightBytes = rows * cols * 2
-            let vectorBytes = cols * 2
-            let outBytes = rows * 2
+            let cells = try product(rows, cols, "rows*cols")
+            let weightBytes = try product(cells, 2, "gemv weight bytes")
+            let vectorBytes = try product(cols, 2, "gemv vector bytes")
+            let outBytes = try product(rows, 2, "gemv output bytes")
+            let (traffic, trafficOverflow) = weightBytes.addingReportingOverflow(vectorBytes)
+            let (bytes, bytesOverflow) = traffic.addingReportingOverflow(outBytes)
+            if trafficOverflow || bytesOverflow {
+                throw BenchError("gemv byte count does not fit in a host integer")
+            }
             return Work(
                 kind: .gemv, elements: rows, rows: rows, cols: cols,
                 logicalThreads: rows, paramCount: rows,
-                bytes: weightBytes + vectorBytes + outBytes,
-                flops: 2 * rows * cols,
+                bytes: bytes,
+                flops: try product(cells, 2, "gemv flops"),
                 formula: "flops = 2 * rows * cols; bytes = 2 * (rows * cols + cols + rows)"
             )
         default:

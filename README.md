@@ -62,7 +62,7 @@ python3 tools/agx_archive.py diff \
   build/phase0/probe_noop.metallib build/phase0/probe_add_const.metallib
 ```
 
-Phase 1 — write those bytes back unchanged, then reload with `failOnBinaryArchiveMiss`. A passing `--verify` means Metal ran the archive. The output of `probe_add_const` is `in[i] + 1`. Changing the `1.0f` to `2.0f`, diffing again, and patching only the bytes that moved is the first real encoding experiment. Do that after the control, and write it up as Entry 02.
+Phase 1 — write those bytes back unchanged, then reload with `failOnBinaryArchiveMiss`. A passing `--verify` means Metal ran the archive. The output of `probe_add_const` is `in[i] + 1`. Changing the `1.0f` to `2.0f`, diffing again, and patching only the bytes that moved is the first real encoding experiment. Re-run with `--expect-add 2` so verification demands the patched result. Do that after the control, and write it up as Entry 02.
 
 ```sh
 python3 tools/agx_archive.py patch build/phase0/probe_add_const.metallib \

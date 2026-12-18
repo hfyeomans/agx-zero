@@ -68,7 +68,7 @@ The applegpu CPU type `0x01000013` is the public value used by metal-profiler, g
 
 `_agc.main.constant_program` is the prologue: it materializes uniforms such as buffer base addresses and the grid size. `_agc.main` is the body. Both names come from the public extractors. `inspect` prints whatever symbols are actually there, with the file offset of each one, so a patch can aim at `section_off` inside `__TEXT,__text`.
 
-AGX instructions are a whole number of 16-bit words, little-endian. `extract --hexdump` prints each 16 bytes as raw bytes and as `u16`, `u32`, and `u64` in that endian. On G13 the 16-bit word `08 00` disassembles as `trap`, and the compiler pads with it. We do not assume G16 still does that until a dump shows the word. The patcher's default pad is `00`. `--pad 0008` is there for the day a dump says the compiler's pad is the trap word.
+AGX instructions are a whole number of 16-bit words, little-endian. `extract --hexdump` prints each 16 bytes as raw bytes and as `u16`, `u32`, and `u64` in that endian. On G13 the 16-bit word `08 00` disassembles as `trap`, and the compiler pads with it. We do not assume G16 still does that until a dump shows the word. The patcher's default pad is `00`. `--pad` repeats raw file bytes, so the little-endian trap word `0x0008` (bytes `08 00`) is `--pad 0800`, once a dump shows G16 still uses that pad.
 
 `section.offset` in a Mach-O is a file position relative to the start of that Mach-O image. It is not `segment.fileoff + section.offset`. The parser uses the section's own offset. The tests lock this with a thin image whose `__TEXT,__text` begins at byte 208 (`32 + 72 + 80 + 24`) and whose segment `fileoff` field is deliberately a different number. The extracted bytes still match.
 
@@ -108,7 +108,7 @@ sequenceDiagram
 
 The reason this is possible on stock macOS is that the archive is a Mach-O container of shader binaries, and the inner instruction bytes are not covered by a cryptographic signature check. That is the layout the public extractors already treat as ordinary file bytes, and it is the property Phase 1 re-checks on this M4 Max. It is not a documented compiler feature. Treat it as an observed property of the container.
 
-The safe control is a round trip: `extract`, then `patch --code` of those same bytes, then `run --archive --verify`. The file is the same length, the load commands are untouched, and the GPU output matches a fresh compile. The proof is smaller. Compile the add kernel twice, once with `1.0f` and once with `2.0f`. Diff. The bytes that flipped are the immediate. Patch only those, reload under the miss flag, and require the output to change from `+1` to `+2`. If the output does not change, the patch did not execute, and the journal says so.
+The safe control is a round trip: `extract`, then `patch --code` of those same bytes, then `run --archive --verify`. The file is the same length, the load commands are untouched, and the GPU output matches a fresh compile. The proof is smaller. Compile the add kernel twice, once with `1.0f` and once with `2.0f`. Diff. The bytes that flipped are the immediate. Patch only those, reload under the miss flag, and require `--verify --expect-add 2` to pass. If the output does not change, the patch did not execute, and the journal says so.
 
 A patch longer than `__TEXT,__text` is refused. Growing the section would slide every later offset, including the symbol table, and the Mach-O would lie. A shorter patch is padded in place to the original length. A random byte inside a real encoding can fault the process. The experiments stay inside a diff we can explain.
 
@@ -205,7 +205,7 @@ The method is a controlled diff.
 3. `dump-archive` both, `extract` both, `diff` the `__TEXT,__text` bytes.
 4. The bytes that moved are the effect of that one change, including a prologue change if the change added a buffer.
 5. When the moved bytes include an immediate, change only the immediate and diff again. Bytes that stay are the opcode. Bytes that flip are the field.
-6. Patch the field, reload with `failOnBinaryArchiveMiss`, `--verify`. The GPU result has to move, or we have not learned an encoding. We have learned that something else is going on.
+6. Patch the field, reload with `failOnBinaryArchiveMiss`, and `--verify --expect-add 2`. The GPU result has to move, or we have not learned an encoding. We have learned that something else is going on.
 
 `probe_noop` against `probe_add_const` is step 3 with a coarse input. The add kernel has device loads and a store. Expect a large diff. That diff is still the right first artifact, because it proves the extractor is pointed at the shader and not at a header. The fine experiment is `+ 1.0f` against `+ 2.0f`, which should be a small diff in a field we can name after we see it.
 

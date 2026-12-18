@@ -82,6 +82,7 @@ def build_macho(
     cpusubtype: int = 0,
     filetype: int = 0x1,
     segment_fileoff: int = 0,
+    symtab_first: bool = False,
 ) -> BuiltImage:
     """Build one thin Mach-O. ``symbols`` is (name, n_sect, offset-in-section)."""
     if bits not in (32, 64):
@@ -117,30 +118,33 @@ def build_macho(
 
     seg_cmd = 0x19 if is64 else 0x1
     seg_cmdsize = seg_size + sect_size * nsects
-    buf += p("II", seg_cmd, seg_cmdsize)
-    buf += name16("__TEXT")
+    segment = bytearray()
+    segment += p("II", seg_cmd, seg_cmdsize)
+    segment += name16("__TEXT")
     if is64:
-        buf += p("QQQQ", 0, total, segment_fileoff, total)
-        buf += p("IIII", 7, 5, nsects, 0)
+        segment += p("QQQQ", 0, total, segment_fileoff, total)
+        segment += p("IIII", 7, 5, nsects, 0)
     else:
-        buf += p("IIII", 0, total, segment_fileoff, total)
-        buf += p("IIII", 7, 5, nsects, 0)
+        segment += p("IIII", 0, total, segment_fileoff, total)
+        segment += p("IIII", 7, 5, nsects, 0)
     for spec in sections:
-        section_start = len(buf)
-        buf += name16(spec.sect)
-        buf += name16(spec.seg)
+        section_start = len(segment)
+        segment += name16(spec.sect)
+        segment += name16(spec.seg)
         off = offsets[(spec.seg, spec.sect)]
         if is64:
-            buf += p("QQ", spec.addr, len(spec.payload))
-            buf += p("IIIIIIII", off, 4, 0, 0, spec.flags, 0, 0, 0)
+            segment += p("QQ", spec.addr, len(spec.payload))
+            segment += p("IIIIIIII", off, 4, 0, 0, spec.flags, 0, 0, 0)
         else:
-            buf += p("II", spec.addr, len(spec.payload))
+            segment += p("II", spec.addr, len(spec.payload))
             # offset, align, reloff, nreloc, flags, reserved1, reserved2
-            buf += p("IIIIIII", off, 4, 0, 0, spec.flags, 0, 0)
-        assert len(buf) - section_start == sect_size
-    assert len(buf) == header_size + seg_cmdsize
-
-    buf += p("IIIIII", 0x2, 24, symoff, len(symbols), stroff, len(strings))
+            segment += p("IIIIIII", off, 4, 0, 0, spec.flags, 0, 0)
+        assert len(segment) - section_start == sect_size
+    assert len(segment) == seg_cmdsize
+    symtab = p("IIIIII", 0x2, 24, symoff, len(symbols), stroff, len(strings))
+    # Command order is not significant. Putting LC_SYMTAB first must still
+    # resolve n_sect after the segment has been read.
+    buf += symtab + segment if symtab_first else segment + symtab
     assert len(buf) == header_size + sizeofcmds
 
     if len(buf) < offsets[next(iter(offsets))]:
@@ -577,6 +581,42 @@ class ArchiveTests(unittest.TestCase):
         with self.assertRaises(agx.ArchiveError) as caught:
             agx.parse(bytes(buf))
         self.assertIn("cmdsize", str(caught.exception))
+
+    def test_symtab_before_segment_still_selects_agc_main(self) -> None:
+        code = bytes(range(32))
+        image = build_macho(
+            [SecSpec("__TEXT", "__text", code, 0x1000, 0x80000400)],
+            [("_agc.main.constant_program", 1, 0), ("_agc.main", 1, 8)],
+            symtab_first=True,
+        )
+        # LC_SYMTAB is 24 bytes and now sits where the segment used to start.
+        self.assertEqual(struct.unpack_from("<I", image.data, 32)[0], 0x2)
+        arch = agx.parse(image.data)
+        blob = arch.select_code(symbol="_agc.main", index=0)
+        self.assertEqual(blob.data, code)
+        self.assertEqual(blob.file_offset, TEXT_OFF_64)
+        main = next(sym for sym in blob.symbols if sym.name == "_agc.main")
+        self.assertEqual(main.section_offset, 8)
+
+    def test_image_budget_stops_a_runaway_walk(self) -> None:
+        built = nested_archive(bytes(range(32)))
+        with self.assertRaises(agx.ArchiveError) as caught:
+            agx.parse(built.data, max_images=2)
+        self.assertIn("Mach-O images", str(caught.exception))
+        self.assertEqual(
+            agx.parse(built.data, max_images=8).select_code(symbol="_agc.main", index=0).data,
+            bytes(range(32)),
+        )
+
+    def test_extract_refuses_to_replace_its_input(self) -> None:
+        built = nested_archive(bytes(range(32)))
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "probe.metallib"
+            src.write_bytes(built.data)
+            refused = _cli("extract", str(src), "-o", str(src))
+            self.assertEqual(refused.returncode, 2)
+            self.assertIn("refusing to extract", refused.stderr)
+            self.assertEqual(src.read_bytes(), built.data)
 
     def test_subtype_capability_byte_is_shown_raw(self) -> None:
         self.assertIn("low24=0x000021", agx.subtype_label(0x80000021))

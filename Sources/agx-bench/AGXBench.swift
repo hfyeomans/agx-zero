@@ -49,6 +49,7 @@ struct AGXBenchCLI {
                 iterations: flags.iterations,
                 threadgroup: flags.threadgroup,
                 scale: flags.scale,
+                expectedAdd: flags.expectAdd,
                 archive: flags.archive.map { URL(fileURLWithPath: $0) },
                 verify: flags.verify ?? false
             )
@@ -71,6 +72,7 @@ struct AGXBenchCLI {
                     iterations: flags.iterations,
                     threadgroup: flags.threadgroup,
                     scale: flags.scale,
+                    expectedAdd: flags.expectAdd,
                     archive: flags.archive.map { URL(fileURLWithPath: $0) },
                     verify: verify
                 ))
@@ -91,7 +93,7 @@ struct AGXBenchCLI {
       dump-archive --kernel NAME --out PATH [--shaders PATH]
       run --kernel NAME [--archive PATH] [--elements N] [--rows N] [--cols N]
           [--warmup N] [--iters N] [--threadgroup N] [--scale F]
-          [--verify] [--json PATH] [--shaders PATH]
+          [--expect-add F] [--verify] [--json PATH] [--shaders PATH]
       bench-all [--elements N] [--rows N] [--cols N] [--warmup N] [--iters N]
           [--threadgroup N] [--scale F] [--no-verify] [--json PATH]
           [--archive PATH] [--shaders PATH]
@@ -101,6 +103,8 @@ struct AGXBenchCLI {
 
     --archive loads an MTLBinaryArchive with MTLPipelineOption.failOnBinaryArchiveMiss.
     A completed run used the archived AGX bytes. A miss is an error, not a recompile.
+    --expect-add changes what probe_add_const --verify requires (default 1).
+    Use 2 after patching the 1.0 immediate to 2.0. --iters is capped at 100000.
 
     Rates use the median GPU interval from commandBuffer.gpuEndTime - gpuStartTime.
     Defaults: run uses 2^20 elements; bench-all uses 2^22. GEMV defaults to 4096x4096.
@@ -122,6 +126,7 @@ struct Flags {
     var iterations: Int = 30
     var threadgroup: Int = 256
     var scale: Float = 0.5
+    var expectAdd: Float = 1
     var verify: Bool?
     var json: String?
 
@@ -156,14 +161,23 @@ struct Flags {
                 flags.warmup = try nonNegative(try value(arg), name: arg)
             case "--iters":
                 flags.iterations = try positive(try value(arg), name: arg)
+                if flags.iterations > 100_000 {
+                    throw BenchError("--iters \(flags.iterations) exceeds 100000")
+                }
             case "--threadgroup":
                 flags.threadgroup = try positive(try value(arg), name: arg)
             case "--scale":
                 let text = try value(arg)
-                guard let scale = Float(text) else {
-                    throw BenchError("--scale \(text) is not a float")
+                guard let scale = Float(text), scale.isFinite else {
+                    throw BenchError("--scale \(text) is not a finite float")
                 }
                 flags.scale = scale
+            case "--expect-add":
+                let text = try value(arg)
+                guard let addend = Float(text), addend.isFinite else {
+                    throw BenchError("--expect-add \(text) is not a finite float")
+                }
+                flags.expectAdd = addend
             case "--verify":
                 flags.verify = true
             case "--no-verify":

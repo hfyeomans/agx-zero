@@ -23,7 +23,7 @@ fat Mach-O, magic 0xcbfebabe on disk as  cb fe ba be
                       └─ _agc.main
 ```
 
-`0xcafebabe` is the classic fat magic and shows up in some metallibs. `0xcbfebabe` is the Metal binary-archive magic. Both are big-endian field headers when macOS writes them. The Mach-O slices themselves are little-endian on Apple Silicon (`0xfeedfacf` on disk as `cf fa ed fe`). AGX instructions are a variable number of 16-bit little-endian words. The public G13 disassembler treats `08 00` as `trap`, and the compiler uses that word as padding. This repo's patcher does not invent a NOP. A short replacement is padded with `00` unless `--pad 0008` is passed.
+`0xcafebabe` is the classic fat magic and shows up in some metallibs. `0xcbfebabe` is the Metal binary-archive magic. Both are big-endian field headers when macOS writes them. The Mach-O slices themselves are little-endian on Apple Silicon (`0xfeedfacf` on disk as `cf fa ed fe`). AGX instructions are a variable number of 16-bit little-endian words. The public G13 disassembler treats `08 00` as `trap`, and the compiler uses that word as padding. This repo's patcher does not invent a NOP. A short replacement is padded with `00` unless a raw byte pattern is passed. The little-endian trap word `0x0008` is the file bytes `08 00`, which is `--pad 0800`.
 
 `tools/agx_archive.py` walks that tree and records absolute file offsets. `extract` writes the `__TEXT,__text` bytes. `diff` compares them. `patch` replaces bytes inside that range and refuses a replacement longer than the section, so load-command offsets stay valid.
 

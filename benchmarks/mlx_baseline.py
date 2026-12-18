@@ -188,8 +188,9 @@ def time_gemv(mx, rows: int, cols: int, warmup: int, iters: int) -> tuple[list[f
         uint K = A_shape[1];
         if (row >= M) return;
         float acc = 0.0f;
+        ulong base = ulong(row) * ulong(K);
         for (uint k = 0; k < K; ++k) {
-            acc += float(A[row * K + k]) * float(x[k]);
+            acc += float(A[base + k]) * float(x[k]);
         }
         y[row] = half(acc);
     """

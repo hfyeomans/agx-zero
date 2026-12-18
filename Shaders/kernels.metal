@@ -33,7 +33,7 @@ kernel void probe_noop(
 // out[tid] = in[tid] + 1.0f
 // The literal is the patch target. A sibling shader that adds 2.0f should
 // flip the immediate and leave the opcode in place. Confirm on device with
-// `run --archive ... --verify`, not by assuming the encoding.
+// `run --archive ... --verify --expect-add 2`. The default expectation is +1.
 kernel void probe_add_const(
     device const float* in [[buffer(0)]],
     device float* out [[buffer(1)]],
@@ -118,7 +118,8 @@ kernel void gemv_fp16(
         return;
     }
     const uint K = params.cols;
-    const device half* rowp = A + row * K;
+    // 64-bit index: row * K wraps a 32-bit uint once the matrix exceeds 2^32 elements.
+    const device half* rowp = A + ulong(row) * ulong(K);
     float acc = 0.0f;
     for (uint k = 0; k < K; ++k) {
         acc += float(rowp[k]) * float(x[k]);
