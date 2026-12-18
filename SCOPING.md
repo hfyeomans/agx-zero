@@ -30,7 +30,7 @@ fat Mach-O, magic 0xcbfebabe on disk as  cb fe ba be
 The Swift side never hand-rolls a pipeline descriptor twice. `dump-archive` and `run --archive` both go through one function that sets:
 
 - the `MTLFunction` compiled from `Shaders/kernels.metal`
-- `MTLCompileOptions.mathMode = .safe` and `fastMathEnabled = false`
+- `MTLCompileOptions.mathMode = .safe`
 - `threadGroupSizeIsMultipleOfThreadExecutionWidth = true`
 - `maxTotalThreadsPerThreadgroup = 1024`
 

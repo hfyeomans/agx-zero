@@ -8,8 +8,8 @@ using namespace metal;
 // threads that have real work. The host rounds the grid up to a full
 // threadgroup; threads at tid >= count return before touching memory.
 //
-// Compile with fast math off (agx-bench sets MTLCompileOptions.fastMathEnabled
-// = false). That keeps the `1.0f` in probe_add_const as an add of a constant,
+// Compile with MTLMathMode.safe (agx-bench sets that on MTLCompileOptions).
+// That keeps the `1.0f` in probe_add_const as an add of a constant,
 // which is the byte Phase 1 wants to find by diffing __TEXT,__text.
 
 struct DispatchParams {

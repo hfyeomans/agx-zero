@@ -312,7 +312,7 @@ final class BenchEngine {
 
     // Dump and reload must share these fields. They are the lookup key the
     // archive is matched on. The AGX bytes are the payload, not the key.
-    // fastMathEnabled is set at compile time for the same reason.
+    // mathMode is set at compile time for the same reason.
     private func makePipelineDescriptor(
         function: any MTLFunction,
         archives: [any MTLBinaryArchive]
@@ -332,9 +332,7 @@ final class BenchEngine {
         let source = try String(contentsOf: shaders, encoding: .utf8)
         let options = MTLCompileOptions()
         // .safe keeps the 1.0f add and the fma() calls intact for ISA diffs.
-        // fastMathEnabled is the older switch; mathMode is what recent SDKs honor.
         options.mathMode = .safe
-        options.fastMathEnabled = false
         let library: any MTLLibrary
         do {
             library = try device.makeLibrary(source: source, options: options)

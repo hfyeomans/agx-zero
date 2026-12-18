@@ -44,7 +44,7 @@ out[tid] = in[tid] + 1.0f;
 
 **MSL.** The function is a `kernel`. `in` and `out` are `device` pointers with buffer indices. `tid` is `thread_position_in_grid`. The literal `1.0f` is a 32-bit immediate. This is the only form a person should have to edit.
 
-**AIR.** `device.makeLibrary(source:options:)` compiles that text to bitcode and returns an `MTLFunction` named `probe_add_const`. The function still describes bindings and types. It is the key we will use later to look the GPU binary back up. `agx-bench` compiles with `MTLMathMode.safe` and fast math off, so the compiler leaves the add of `1.0f` as an add of a constant instead of folding it into a surrounding multiply.
+**AIR.** `device.makeLibrary(source:options:)` compiles that text to bitcode and returns an `MTLFunction` named `probe_add_const`. The function still describes bindings and types. It is the key we will use later to look the GPU binary back up. `agx-bench` compiles with `MTLMathMode.safe`, so the compiler leaves the add of `1.0f` as an add of a constant instead of folding it into a surrounding multiply.
 
 **Pipeline state.** `addComputePipelineFunctions` is where Metal lowers AIR onto this GPU. The output is an `MTLComputePipelineState`: a handle, plus a binary the archive can store. Creating the pipeline is the expensive compile. Running it is a dispatch.
 
