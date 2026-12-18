@@ -6,6 +6,27 @@ The template is at the bottom. Copy it forward. Do not edit an old entry to matc
 
 ---
 
+## Quick reference: acronyms & terms
+
+| Term | What it is & why it matters in `agx-zero` |
+| --- | --- |
+| **AGX** | Apple's GPU architecture and native machine-code instruction set — Apple's counterpart to NVIDIA SASS. |
+| **G16** | The AGX GPU generation inside Apple M4 / M4 Max (`applegpu` subtype `0x000001d3`). |
+| **ISA** | Instruction Set Architecture — the exact bit patterns the GPU hardware decodes and executes. |
+| **MSL** | Metal Shading Language — the C++-like GPU source code written in `.metal` files. |
+| **AIR** | Apple Intermediate Representation — LLVM-based bitcode inside `.metallib`, analogous to NVIDIA PTX. |
+| **MTLBinaryArchive** | Metal's serialized fat Mach-O container holding compiled AGX bytes so we can inspect, patch, and reload them with `failOnBinaryArchiveMiss`. |
+| **GEMV** | General Matrix–Vector multiply (`y = A * x`) — the memory-bandwidth-bound core op of batch-1 LLM token decoding. |
+| **GEMM** | General Matrix–Matrix multiply — the compute-bound counterpart used in prompt prefill and training. |
+| **FP16 / FP32** | 16-bit half-precision (2 B) and 32-bit single-precision (4 B) floating-point numbers. |
+| **FMA** | Fused Multiply-Add (`a * b + c`) executed in one instruction with a single rounding step. |
+| **SIMDgroup** | 32 lockstep GPU threads on Apple Silicon sharing fast register shuffles like `simd_sum`, analogous to an NVIDIA warp. |
+| **SLC** | System Level Cache — large on-chip cache shared across CPU and GPU; lets 33.6 MB workloads exceed the 546 GB/s DRAM bus. |
+| **DVFS** | Dynamic Voltage and Frequency Scaling — GPU clock ramping that causes latency variance on short dispatches. |
+| **MLX** | Apple's open-source array framework for Apple Silicon, used as our Metal-compiled speed benchmark. |
+
+---
+
 ## Entry 00 — Project kickoff and the architecture mental model
 
 **Date:** 2026-12-18
@@ -416,6 +437,126 @@ Round-trip check under \`failOnBinaryArchiveMiss\`: \`gemv_fp16_simd.metallib\` 
 ### How to explain this in 60 seconds
 
 Our Phase 0 naive \`gemv_fp16\` left 5.7× of the M4 Max on the table because it only launched 4,096 threads across 40 cores. Giving every row a full 32-lane SIMDgroup with coalesced 64-bit \`half4\` loads (\`gemv_fp16_simd\`, just 474 bytes of G16 machine code) jumped \`4096×4096\` from **76.0 GB/s** to **539.1 GB/s** (**7.1×** faster, with a **608.5 GB/s** peak out of SLC on \`gemv_fp16_tuned\`). More importantly, on a real LLM-scale \`14336×4096\` weight matrix (117.5 MB, well past the System Level Cache), \`gemv_fp16_simd\` sustained **491.0 GB/s p50** and **519.7 GB/s min** — 95.1% of Apple's 546.7 GB/s DRAM spec, faster than 201 MB \`vec_add\` (466.0 GB/s), and **11.4% faster than 10×-batched MLX 0.33.0** (440.9 GB/s), with **0.0 max abs error across all 14,336 rows**. The lesson from the negative experiments: on Apple G16, low register pressure and maximum occupancy beat wide 128-bit loads and manual \`threadgroup\` caching.
+
+---
+
+## Entry 04 — Dissecting `probe_add_const.agx` & `gemv_fp16_simd.agx`, building `tools/agx_isa.py`, and running multi-instruction hand-assembled G16 AGX
+
+**Date:** 2026-12-18
+**Machine:** Apple M4 Max, 40-core G16, Metal 4, macOS 27.2, Xcode 27.2, Swift 6.4.2. `threadExecutionWidth` = 32. `applegpu` subtype = `0x000001d3`.
+**Phase:** Phase 3 — G16 ISA dissection, `tools/agx_isa.py` disassembler/assembler, and live multi-instruction hand-assembled execution.
+
+### Hypothesis
+
+Differential Metal probing against `probe_add_const` (1-line swaps of `fadd`, `fmul`, `ffma`, `simd_sum`, `half4` dot, loops, and bounds checks) should let us map every instruction boundary in both `probe_add_const.agx` (122 B) and `gemv_fp16_simd.agx` (474 B) with zero guesswork. Once encoded in `tools/agx_isa.py`, hand-assembled multi-instruction sequences — including sums impossible as a single 7-bit mini-float (like `+17.5f`) and width-changing `ffma + 2× nop` replacements — should execute live on the M4 Max under `MTLPipelineOption.failOnBinaryArchiveMiss` and pass 4,096/4,096 exact verification.
+
+### What we ran
+
+1. Compiled and extracted 30 differential 1-line Metal probe shaders into `build/phase3/` (`p_copy`, `p_add_1`, `p_add_2`, `p_sub_1`, `p_mul_2`, `p_mul_3`, `p_fma_3_5`, `p_add_mul`, `p_add_self`, `p_mul_self`, `p_fma_self`, `p_no_bounds`, `p_tid_only`, `p_const_1`, `p_simd_sum`, `p_half4_dot`, `p_fadd_0_5`, `p_fadd_1_5`, `p_fadd_4`, `p_fadd_5`, `p_fadd_neg2`, `p_fadd_100`, `p_fmul_neg3`, `p_fadd_2regs`, `p_fmul_2regs`, `p_ffma_3regs`, `p_shift_and`, `p_f32_to_f16`, `p_loop_add`, `p_lane0`).
+2. Built `tools/agx_isa.py` (G16 disassembler + verified encoders + CLI `disasm` / `asm`) and `tests/test_agx_isa.py`, and ran `python3 -m unittest discover -s tests -v` (**30/30 passing**).
+3. Disassembled `build/phase0/probe_add_const.metallib` (13 instructions, 0 unknown) and `build/phase2/gemv_fp16_simd.metallib` (67 instructions, 0 unknown).
+4. Spliced two hand-assembled multi-instruction payloads into `build/phase3/p_add_mul.metallib` (128 B carrier compiled from `(src[tid] + 10.0f) * 2.0f`) at offset `0x5c` using `tools/agx_archive.py patch` and executed both live on the M4 Max under `failOnBinaryArchiveMiss`:
+   - **Proof 1 (`build/phase3/hand_asm_add_17_5.metallib`):** `fadd.keep r1, r1, 10.0f; fadd.nolast r1, r1, 7.5f` → `--expect-add 17.5 --verify`
+   - **Proof 2 (`build/phase3/hand_asm_ffma_5_0.metallib`):** `ffma r1, r1, 1.0f, 5.0f; nop; nop` → `--expect-add 5.0 --verify`
+
+### What the bytes and the numbers showed
+
+**1. Complete decoded map of `build/phase0/probe_add_const.agx` (122 bytes, 13 instructions, 0 unknown)**
+
+`_agc.main.constant_program` (`0x0000..0x000e`, 14 B, padded with `06 00` `nop`s to `0x0040`):
+
+| Offset | Raw bytes | Len | Mnemonic & operands | Role |
+| --- | --- | ---: | --- | --- |
+| `0x0000` | `03 00 07 00 02 00 00 00` | 8 | `uniform_load slot=0x07, len=2` | Load buffer argument descriptor |
+| `0x0008` | `60 00` | 2 | `wait 0x60` | Wait for uniform load |
+| `0x000a` | `0e 00 00 00` | 4 | `stop` | End constant program |
+
+`_agc.main` (`0x0040..0x007a`, 58 B):
+
+| Offset | Raw bytes | Len | Mnemonic & operands | Role |
+| --- | --- | ---: | --- | --- |
+| `0x0040` | `0c a0 10 06` | 4 | `get_sr r0, sr_tid.x` | `tid = thread_position_in_grid.x` |
+| `0x0044` | `0a 0d 22 01 84 20` | 6 | `icmp r6, src1=0x01` | Compare `tid >= n` |
+| `0x004a` | `0f 05 54 01` | 4 | `if_exec nest=1` | Guard active lanes |
+| `0x004e` | `67 00 44 02 00 00 20 00 51 01 00 40` | 12 | `device_load.f32 r1, [buf0 + idx]` | Load `src[tid]` into `r1` |
+| `0x005a` | `46 00` | 2 | `wait 0x46` | Scoreboard wait for load |
+| `0x005c` | `19 b1 14 03 80 c0` | 6 | `fadd r1, r1, 1.0f` | `r1 = r1 + 1.0f` (`0xb1`) |
+| `0x0062` | `e7 00 54 02 01 00 21 00 51 00 00 90` | 12 | `device_store.f32 [buf1 + idx], r1` | Store `dst[tid] = r1` |
+| `0x006e` | `11 00` | 2 | `wait 0x11` | Scoreboard wait for store |
+| `0x0070` | `0f 06 04 01 00 00` | 6 | `pop_exec 1` | Restore execution mask |
+| `0x0076` | `0e 00 00 00` | 4 | `stop` | End shader |
+
+**2. Key annotated sections of `build/phase2/gemv_fp16_simd.agx` (474 bytes, 67 instructions, 0 unknown)**
+
+- **Constant program (`0x0000..0x0034`, 52 B):** loads `params.rows` and `params.cols` via `67 20 44 00 ... 11 04 01 40` (`device_load.u32x2`), waits (`22 00`), precomputes `K4 = K >> 2` (`a7 10 54 12 ...`), and stops (`0e 00 00 00`).
+- **Row/lane prologue (`0x0040..0x00c9`):** `get_sr r0, sr_tid.x` (`0c a0 10 06`), `row = tid >> 5` (`a7 10 54 04 ...`), bounds guard `jmp_exec_none 0x01d0` (`0f 01 54 76 01 00 00 00 00 00`, `0x005a + 0x0176 = 0x01d0`), 64-bit `ulong(row) * ulong(K)` (`9f 00 54 0a ...`), `lane = tid & 31` (`3b 01 2f 9f 10 02 00 00 00 00`), and `acc = r5 = 0` (`5b 00 06 00`).
+- **Hot inner `half4` loop (`0x00ca..0x0129`):**
+  - `0x00ce`: `67 00 24 0c 00 08 20 00 47 09 00 40` — `device_load.f16x4 r6_r7, [buf0 + idx]` (`row4[k]`), followed by `68 00` (`wait`).
+  - `0x00dc`: `67 00 44 14 01 08 20 00 47 09 00 40` — `device_load.f16x4 r10_r11, [buf1 + idx]` (`x4[k]`), followed by `48 00` (`wait`).
+  - `0x00ea..0x0101`: `iadd r8, ..., 32` (`k += 32`) + `icmp.ext` (`k < K4`) + `00 00 00 00` + `wait 0x60`.
+  - `0x0102`: `e9 0c 3d 14 00 c0` — `fmul.f16 r14, r6l.f16, r10l.f16` (lane 0)
+  - `0x0108`: `69 0c 3e 14 98 1c` — `ffma.f16 r6, r6h.f16, r10h.f16, r14` (lane 1)
+  - `0x010e`: `69 0e 3a 16` — `ffma.f16 r6, r7l.f16, r11l.f16, r6` (lane 2, **4-byte compact** `acc=dst`)
+  - `0x0112`: `69 0e 3e 16 98 0c` — `ffma.f16 r6, r7h.f16, r11h.f16, r6` (lane 3)
+  - `0x0118`: `59 0b 18 0d` — `fadd r5, r5, r6` (`acc += dot`, **4-byte compact**)
+  - `0x011c`: `8f 04 54 02` — `while_exec nest=2`
+  - `0x0120`: `0f 00 54 ae ff ff ff ff ff 00` — `jmp_exec_any 0x00ce` (`rel = -82 = -0x52`, `0x0120 - 0x52 = 0x00ce` exact!)
+- **Scalar tail loop (`0x0136..0x01a5`):** `device_load.f16` (`41 01`) + 8-byte `ffma.f16 r5, r4l.f16, r6l.f16, r5` (`59 08 3e 0c 81 0a 02 c0`) + backward branch `0x0190 → 0x0158` (`rel = -56`).
+- **Reduction & store epilogue (`0x01a6..0x01d9`):**
+  - `0x01a6`: `3f 06 54 00 03 14 14 12` — `simd_sum r0, r5` (single 8-byte hardware 32-lane FP32 reduction!)
+  - `0x01ae`: `0a 07 2b 80 06 00 07 02 00 00` — `icmp.eq r3, 0` (`lane == 0u`)
+  - `0x01b8`: `0f 05 54 01` — `if_exec nest=1`
+  - `0x01bc`: `01 01 1c 81 00 02` — `f2f16 r0l.f16, r0` (`half(acc)`)
+  - `0x01c2`: `e7 00 54 00 02 02 21 00 41 00 00 10` — `device_store.f16 [buf2 + idx], r0l` (`y[row] = half(acc)`)
+  - `0x01ce..0x01d9`: `wait 0x11` + `pop_exec 2` + `stop`.
+
+### Inputs, outputs & raw AGX hex machine code
+
+- **Carrier shader (`build/phase3/p_add_mul.metal`):** `dst[tid] = (src[tid] + 10.0f) * 2.0f;` (128 B `__TEXT,__text`; original 12-byte ALU body at `0x005c..0x0067`: `19 e5 34 03 80 c0 19 c1 15 03 80 00`).
+- **Input buffers:** `elements = 4096`, `warmup = 2`, `iters = 5`, `src[i] = float(i % 1024) * 0.001f`.
+
+**Proof 1 — Chained 2-instruction hand-assembled `fadd` (`+17.5f`, impossible as one 7-bit mini-float):**
+```text
+$ python3 tools/agx_isa.py asm "fadd.keep r1, r1, 10.0f; fadd.nolast r1, r1, 7.5f"
+12 bytes: 19 e5 34 03 80 c0 19 df 14 03 80 00
+
+Disassembly at 0x005c..0x0067 in build/phase3/hand_asm_add_17_5.metallib:
+  0x005c: 19 e5 34 03 80 c0  fadd r1, r1, 10.0f  ; imm=0xe5
+  0x0062: 19 df 14 03 80 00  fadd r1, r1, 7.5f   ; imm=0xdf
+
+Live M4 Max output:
+  source: binary-archive failOnBinaryArchiveMiss
+  ms min/p50/p95/mean: 0.0076 / 0.0077 / 0.0078 / 0.0077
+  verify: pass (4096/4096 exact, addend 17.5)
+```
+
+**Proof 2 — Width-changing 3-instruction hand-assembled `ffma + 2× nop` (6B+6B → 8B+2B+2B, `+5.0f`):**
+```text
+$ python3 tools/agx_isa.py asm "ffma r1, r1, 1.0f, 5.0f; nop; nop"
+12 bytes: 19 03 0e b1 21 d4 02 c2 06 00 06 00
+
+Disassembly at 0x005c..0x0067 in build/phase3/hand_asm_ffma_5_0.metallib:
+  0x005c: 19 03 0e b1 21 d4 02 c2  ffma r1, r1, 1.0f, 5.0f
+  0x0064: 06 00                    nop
+  0x0066: 06 00                    nop
+
+Live M4 Max output:
+  source: binary-archive failOnBinaryArchiveMiss
+  ms min/p50/p95/mean: 0.0076 / 0.0077 / 0.0100 / 0.0085
+  verify: pass (4096/4096 exact, addend 5.0)
+```
+
+### What surprised us
+
+- **G16 unified FP32 ALU under low nibble `0x9`:** On public G13/G14 AGX (Asahi Linux), `fmul`, `fadd`, and `ffma` occupy separate opcode bytes (`0x1a`, `0x2a`, `0x3a`). On M4 Max G16 (`0x01d3`), Apple packed all three into a single low-nibble `0x9` family where the high nibble of `byte[0]` is the destination register (`r0..r15`) and `byte[2] & 3` selects `fadd` (`0`), `fmul` (`1`), or `ffma` (`2`), with `byte[2] & 8` negating the immediate operand!
+- **4-byte compact FP32 instructions exist on G16:** Inside `gemv_fp16_simd.agx`'s hot loop, Apple's compiler emits 4-byte `ffma.f16` (`69 0e 3a 16`, accumulating into `dst`) and 4-byte `fadd` (`59 0b 18 0d`) alongside 6-byte and 8-byte forms.
+- **`ffma` `src2` clears bit 0 of the mini-float:** In 6-byte `fadd`/`fmul`, `1.0f` is `0xb1` and `5.0f` is `0xd5` (bit 0 = 1). In 8-byte `ffma` `src2`, the exact same 7-bit exponent+mantissa sits with bit 0 cleared (`0xb0` for `1.0f`, `0xd4` for `5.0f`).
+- **`simd_sum` is a single 8-byte hardware instruction (`3f 06 ...`)** — no manual 5-stage butterfly shuffle loop in the compiled binary.
+- **`MTLBinaryKey` AIR hash check caught our own flag omission:** Running the patched `p_add_mul.metallib` without `--shaders build/phase3/p_add_mul.metal` immediately failed with `AGXMetalG16X Code=3` (`Unable to find function in binary archives`), re-confirming that `failOnBinaryArchiveMiss` enforces exact pipeline-key matching and never silently recompiles.
+
+### How to explain this in 60 seconds
+
+We went from toggling a single constant byte to reading and writing real M4 Max G16 machine code. By compiling 30 one-line differential Metal shaders and diffing their `__TEXT,__text` bytes, we decoded every single instruction in `probe_add_const.agx` (13 instructions, 122 bytes) and our 539 GB/s `gemv_fp16_simd.agx` winner (67 instructions, 474 bytes) with zero unknown opcodes — right down to the `half4` loads, the 4-wide FP16-to-FP32 dot loop, exact PC-relative loop branches, and the single 8-byte hardware `simd_sum` instruction. The biggest G16 surprise: Apple unified `fadd`, `fmul`, and `ffma` under one opcode nibble (`0x9`) with the destination register in the upper nibble and the operation in byte 2. We encoded those rules into `tools/agx_isa.py` and proved it live on the M4 Max under `failOnBinaryArchiveMiss`: first by hand-assembling two chained `fadd`s (`+10.0f` then `+7.5f`) to compute `+17.5f` — a value that can't even fit in a single 7-bit mini-float — and second by replacing two 6-byte instructions with a hand-assembled 8-byte `ffma` plus two 2-byte `nop`s. Both passed 4,096 out of 4,096 elements exact.
 
 ---
 
