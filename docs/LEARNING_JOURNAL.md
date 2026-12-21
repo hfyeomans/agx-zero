@@ -24,6 +24,8 @@ The template is at the bottom. Copy it forward. Do not edit an old entry to matc
 | **SLC** | System Level Cache — large on-chip cache shared across CPU and GPU; lets 33.6 MB workloads exceed the 546 GB/s DRAM bus. |
 | **DVFS** | Dynamic Voltage and Frequency Scaling — GPU clock ramping that causes latency variance on short dispatches. |
 | **MLX** | Apple's open-source array framework for Apple Silicon, used as our Metal-compiled speed benchmark. |
+| **PC** | Program Counter — the byte address of the current instruction; G16 branches store a signed displacement relative to their own address. |
+| **Carrier** | A Metal-compiled `.metallib` whose pipeline key and buffer layout a hand-assembled kernel reuses; only its `__TEXT,__text` bytes are replaced. |
 
 ---
 
@@ -557,6 +559,244 @@ Live M4 Max output:
 ### How to explain this in 60 seconds
 
 We went from toggling a single constant byte to reading and writing real M4 Max G16 machine code. By compiling 30 one-line differential Metal shaders and diffing their `__TEXT,__text` bytes, we decoded every single instruction in `probe_add_const.agx` (13 instructions, 122 bytes) and our 539 GB/s `gemv_fp16_simd.agx` winner (67 instructions, 474 bytes) with zero unknown opcodes — right down to the `half4` loads, the 4-wide FP16-to-FP32 dot loop, exact PC-relative loop branches, and the single 8-byte hardware `simd_sum` instruction. The biggest G16 surprise: Apple unified `fadd`, `fmul`, and `ffma` under one opcode nibble (`0x9`) with the destination register in the upper nibble and the operation in byte 2. We encoded those rules into `tools/agx_isa.py` and proved it live on the M4 Max under `failOnBinaryArchiveMiss`: first by hand-assembling two chained `fadd`s (`+10.0f` then `+7.5f`) to compute `+17.5f` — a value that can't even fit in a single 7-bit mini-float — and second by replacing two 6-byte instructions with a hand-assembled 8-byte `ffma` plus two 2-byte `nop`s. Both passed 4,096 out of 4,096 elements exact.
+
+---
+
+## Entry 05 — Hand-assembling whole G16 kernels: byte-exact round trips, a new kernel with a symbolic branch, and a smaller GEMV
+
+**Date:** 2026-12-21 (assembly work started 2026-12-18; all device runs below were repeated on 2026-12-21)
+**Machine:** Apple M4 Max, 40-core G16, Metal 4, macOS 27.2, Xcode 27.2, Swift 6.4.2, MLX 0.33.0 (`/tmp/agx-mlx-venv`). `threadExecutionWidth` = 32. `applegpu` subtype = `0x000001d3`.
+**Phase:** Phase 4 — full-kernel symbolic assembler, round-trip reassembly, and standalone hand-assembled kernels run live under `failOnBinaryArchiveMiss`.
+**Code walkthrough:** [`docs/ASSEMBLER_WALKTHROUGH.md`](ASSEMBLER_WALKTHROUGH.md) explains the decoder, the bitfield packing, the mini-float encoder, the two-pass label resolver, and how a `.agx.s` file becomes `__TEXT,__text` bytes.
+
+### Hypothesis
+
+Entry 04 replaced a few ALU instructions inside a kernel that Metal had compiled. The next step is to own the whole kernel: write every byte from the constant program through `stop` in a symbolic `.agx.s` file, including branches to named labels, and have the GPU run it.
+
+The intuition is that a kernel is a list of instructions whose only position-dependent fields are its branches. If the assembler knows the byte length of every instruction, it can compute every label's address in a first pass and fill in each branch's PC-relative displacement in a second pass. Then deleting instructions, as in dropping GEMV's scalar tail loop, needs no manual branch fix-ups.
+
+What would falsify it:
+
+1. Reassembling Metal's own kernels (`probe_add_const` 122 B, `vec_add` 136 B, `gemv_fp16_simd` 474 B) from `.agx.s` does not reproduce the original bytes exactly.
+2. A reassembled or new kernel fails to load under `failOnBinaryArchiveMiss`, or loads and computes the wrong output.
+3. A new kernel with a branch that Metal never emitted in that position (Milestone A) takes the wrong path for threads past the end of the buffer.
+
+### What we ran
+
+Sources are in `kernels/agx/`. Every archive was rebuilt from those sources into `build/phase4/rerun/` on 2026-12-21, and the rebuilt archives were compared with the ones left in `build/phase4/` from 2026-12-18.
+
+```bash
+R=build/phase4/rerun
+# Round trips: assemble the .agx.s and splice it into the kernel's own archive
+python3 tools/agx_isa.py asm --file kernels/agx/probe_add_const.agx.s --out $R/probe_add_const.agx \
+    --patch build/phase0/probe_add_const.metallib --patch-out $R/probe_add_const_rt.metallib
+.build/release/agx-bench dump-archive --kernel vec_add --out $R/vec_add_metal.metallib
+python3 tools/agx_isa.py asm --file kernels/agx/vec_add.agx.s --out $R/vec_add.agx \
+    --patch $R/vec_add_metal.metallib --patch-out $R/vec_add_rt.metallib
+python3 tools/agx_isa.py asm --file kernels/agx/gemv_fp16_simd.agx.s --out $R/gemv_fp16_simd.agx \
+    --patch build/phase2/gemv_fp16_simd.metallib --patch-out $R/gemv_fp16_simd_rt.metallib
+
+# New kernels: splice into a carrier whose pipeline key matches the launch
+python3 tools/agx_isa.py asm --file kernels/agx/standalone_branch_chain.agx.s --out $R/standalone_branch_chain.agx \
+    --patch build/phase3/p_loop_add.metallib --patch-out $R/standalone_branch_chain.metallib
+python3 tools/agx_isa.py asm --file kernels/agx/gemv_fp16_hand_notail.agx.s --out $R/gemv_fp16_hand_notail.agx \
+    --patch build/phase2/gemv_fp16_simd.metallib --patch-out $R/gemv_fp16_hand_notail.metallib
+
+# Live runs, all with --archive (failOnBinaryArchiveMiss) and --verify
+.build/release/agx-bench run --kernel probe_add_const --archive $R/probe_add_const_rt.metallib --elements 4096 --verify
+.build/release/agx-bench run --kernel vec_add --archive $R/vec_add_rt.metallib --elements 4194304 --warmup 10 --iters 50 --verify
+.build/release/agx-bench run --kernel probe_add_const --shaders build/phase3/p_loop_add.metal \
+    --archive $R/standalone_branch_chain.metallib --elements 4096 --expect-add 22.5 --verify
+.build/release/agx-bench run --kernel gemv_fp16_simd --archive $R/gemv_fp16_hand_notail.metallib \
+    --rows 4096 --cols 4096 --threadgroup 128 --warmup 10 --iters 50 --verify
+python3 -m unittest discover -s tests
+```
+
+GEMV timing used 9 interleaved repetitions per variant and shape (`warmup=10`, `iters=50`, `threadgroup=128`), rotating through Metal-compiled `gemv_fp16_simd`, the reassembled round trip, and the hand-assembled no-tail kernel. Results are in `build/phase4/rerun/final/*.json`.
+
+### What the bytes and the numbers showed
+
+#### 1. Round trips are byte-exact, and they run
+
+| Kernel | Metal `__TEXT,__text` | Reassembled from `.agx.s` | Byte comparison | Live run under `failOnBinaryArchiveMiss` |
+| --- | ---: | ---: | --- | --- |
+| `probe_add_const` | 122 B | 122 B | identical | `verify: pass (4096/4096 exact, addend 1.0)` |
+| `vec_add` | 136 B | 136 B | identical | `verify: pass (4194304/4194304 exact)`, median p50 **543.3 GB/s** over 9 runs |
+| `gemv_fp16_simd` | 474 B | 474 B | identical | `verify: pass (4096/4096 rows, max abs 0)` and `(14336/14336 rows, max abs 0)` |
+
+The patched archives are byte-identical to the originals (`cmp` reports no difference), so the round trip changes nothing in the container either. The bounds checks also hold when the grid is padded: `probe_add_const` and `vec_add` passed at 4,000 and 1,000,003 elements, where the dispatch rounds up to 4,096 and 1,000,192 threads.
+
+#### 2. Milestone A: a new kernel written from byte 0, with a symbolic early-exit branch
+
+`standalone_branch_chain` computes `out[tid] = (((in[tid] + 10.0f) * 2.0f) * 0.5f) + 7.5f + 5.0f`, which is `in[tid] + 22.5f`. `22.5` is rejected by `encode_minifloat7` ("mantissa not representable in 3 bits"), so no single `fadd` immediate can do it. The kernel was assembled into the `p_loop_add` carrier (180 B `__TEXT,__text`, a kernel named `probe_add_const` that sums a strided loop).
+
+```text
+_agc.main:                                        assembled bytes
+    get_sr r0, sr_tid.x                           0x0040: 0c a0 10 06
+    icmp u6, r0                                   0x0044: 0a 0d 22 01 84 20
+    if_exec 1                                     0x004a: 0f 05 54 01
+    jmp_exec_none exit                            0x004e: 0f 01 54 44 00 00 00 00 00 00   ; +0x44 -> 0x0092
+    device_load.f32 r1, [buf0 + tid], b2=0x44     0x0058: 67 00 44 02 00 00 20 00 51 01 00 40
+    wait 0x46                                     0x0064: 46 00
+    fadd.keep r1, r1, 10.0f                       0x0066: 19 e5 34 03 80 c0
+    fmul.keep r1, r1, 2.0f                        0x006c: 19 c1 35 03 80 c0
+    fmul.keep r1, r1, 0.5f                        0x0072: 19 a1 35 03 80 c0
+    fadd.keep r1, r1, 7.5f                        0x0078: 19 df 34 03 80 c0
+    fadd.nolast r1, r1, 5.0f                      0x007e: 19 d5 14 03 80 00
+    device_store.f32 [buf1 + tid], r1             0x0084: e7 00 54 02 01 00 21 00 51 00 00 90
+    wait 0x11                                     0x0090: 11 00
+exit:
+    pop_exec 1                                    0x0092: 0f 06 04 01 00 00
+    stop                                          0x0098: 0e 00 00 00
+```
+
+The branch at `0x004e` is the part Metal did not write in this form for `probe_add_const`, which falls through its `if_exec` and has no branch. The assembler resolved `exit` to `0x0092`, and `0x0092 - 0x004e = 0x44`.
+
+Live results:
+
+- 4,096 elements: `source: binary-archive failOnBinaryArchiveMiss`, `verify: pass (4096/4096 exact, addend 22.5)`.
+- Padded grids, where threads with `tid >= n` must take the branch: 4,000 elements (4,096 dispatched) `pass (4000/4000 exact, addend 22.5)`; 4,097 (4,352 dispatched) `pass (4097/4097 exact, addend 22.5)`; 1,000,003 (1,000,192 dispatched) `pass (1000003/1000003 exact, addend 22.5)`.
+- Controls: the unpatched `p_loop_add` carrier fails with `gpu 260096.0 expected 1.0` at 4,096 elements, so the pass comes from our bytes and not from the carrier. Running the archive without `--shaders build/phase3/p_loop_add.metal` fails with `Unable to find function "probe_add_const" (compute pipeline) in binary archives`, the pipeline-key check from Entry 04.
+- Size: 156 B assembled, padded with 24 `00` bytes to the carrier's 180 B.
+- Time at 1,048,576 elements (8 MB of traffic): median p50 **0.0290 ms**, about 289 GB/s, against **0.0289 ms** for the reassembled `probe_add_const`. Five chained ALU ops cost nothing measurable next to one, at this size.
+
+What the padded-grid runs do *not* prove: they show the out-of-range threads did no harm, but they cannot show the branch was taken, because a thread that skipped the branch and ran off the end of the buffer would not be visible to a check of `0..n-1`.
+
+#### 3. Hand-assembled GEMV without the scalar tail
+
+`gemv_fp16_hand_notail.agx.s` keeps Metal's constant program, prologue, `half4` loop, `simd_sum` and lane-0 store, and deletes the scalar tail loop (`0x0136..0x01a5` in Metal's 474 B kernel). It also changes `pop_exec.24 1` after the vector loop to `pop_exec 1`. The result is **362 B**, and the two-pass resolver moved `exit` from `0x01d0` to `0x0160`, so the early-exit branch at `0x005a` changed from `rel +0x176` to `rel +0x106`.
+
+```text
+skip_vec_loop:                                    0x0130: 0f 06 04 01 00 00   pop_exec 1
+    pop_exec 1
+    simd_sum r0, r5                               0x0136: 3f 06 54 00 03 14 14 12
+    icmp.eq r3, 0                                 0x013e: 0a 07 2b 80 06 00 07 02 00 00
+    if_exec 1                                     0x0148: 0f 05 54 01
+    f2f16 r0l.f16, r0                             0x014c: 01 01 1c 81 00 02
+    device_store.f16 [buf2 + idx], r0l, ...       0x0152: e7 00 54 00 02 02 21 00 41 00 00 10
+    wait 0x11                                     0x015e: 11 00
+exit:
+    pop_exec 2                                    0x0160: 0f 06 04 02 00 00
+    stop                                          0x0166: 0e 00 00 00
+```
+
+Correctness depends on `K`:
+
+| Shape | Reassembled Metal `gemv_fp16_simd` | Hand-assembled no-tail (362 B) |
+| --- | --- | --- |
+| `4096×4096` | `pass (4096/4096 rows, max abs 0)` | `pass (4096/4096 rows, max abs 0)` |
+| `14336×4096` | `pass (14336/14336 rows, max abs 0)` | `pass (14336/14336 rows, max abs 0)` |
+| `4096×4095` | `pass (4096/4096 rows, max abs 0)` | **fail**: `verify gemv row 5: gpu -127.75 expected -128.5` |
+| `4096×4097` | `pass (4096/4096 rows, max abs 0)` | **fail**: `verify gemv row 0: gpu 192.75 expected 192.0` |
+
+So the no-tail kernel is correct exactly when `K` is a multiple of 4, as its source comment says, and wrong otherwise. It is a specialization, not a replacement.
+
+Timing (GPU timestamps, 9 interleaved runs each, `warmup=10`, `iters=50`):
+
+**`4096×4096` (33.57 MB).** The p50 was bimodal today. Most runs sat near 0.131 ms (about 256 GB/s), and a few landed near 0.063 ms (about 530 GB/s). Metal-compiled `gemv_fp16_simd` showed the same split, so it is the machine state on 2026-12-21, not the kernels.
+
+| Variant | Median of run p50s | GB/s at that median | Best run p50 | GB/s at best p50 | Fastest single iteration | Verify |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| Metal-compiled `gemv_fp16_simd` | 0.1321 ms | 254.2 | 0.1300 ms | 258.3 | 0.0580 ms (578.4 GB/s) | 4096/4096 rows |
+| Reassembled `gemv_fp16_simd` (archive) | 0.1311 ms | 256.0 | 0.0632 ms | 531.3 | 0.0560 ms (599.5 GB/s) | 4096/4096 rows |
+| Hand-assembled no-tail (362 B, archive) | 0.1314 ms | 255.5 | 0.0639 ms | 525.7 | 0.0541 ms (620.7 GB/s) | 4096/4096 rows |
+| Entry 03 record, 2026-12-18 | 0.0623 ms | 539.1 | — | — | 0.0587 ms (571.8 GB/s) | 4096/4096 rows |
+| MLX `A @ x`, single `mx.eval` | 0.2282–0.2486 ms | 135–147 | — | — | — | — |
+| MLX `A @ x`, 10× batched | 0.0419–0.0623 ms | 538–800 | — | — | — | — |
+
+**`14336×4096` (117.48 MB, past the SLC).**
+
+| Variant | Median of run p50s | GB/s at that median | Best run p50 | GB/s at best p50 | Fastest single iteration | Verify |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| Metal-compiled `gemv_fp16_simd` | 0.2593 ms | 453.0 | 0.2521 ms | 466.1 | 0.2324 ms (505.5 GB/s) | 14336/14336 rows |
+| Reassembled `gemv_fp16_simd` (archive) | 0.2572 ms | 456.7 | 0.2506 ms | 468.8 | 0.2355 ms (498.8 GB/s) | 14336/14336 rows |
+| Hand-assembled no-tail (362 B, archive) | 0.2565 ms | 458.1 | 0.2375 ms | 494.6 | 0.2324 ms (505.6 GB/s) | 14336/14336 rows |
+| Entry 03 record, 2026-12-18 | 0.2393 ms | 491.0 | — | — | 0.2260 ms (519.7 GB/s) | 14336/14336 rows |
+| MLX `A @ x`, single `mx.eval` | 0.3229–0.3669 ms | 320–364 | — | — | — | — |
+| MLX `A @ x`, 10× batched | 0.2376–0.2657 ms | 442–494 | — | — | — | — |
+
+Reading the table: on both shapes the no-tail kernel is within run-to-run noise of Metal's own `gemv_fp16_simd`. Dropping 112 bytes of tail code that never runs for `K = 4096` neither helps nor hurts measurably. The Entry 03 p50 values (539.1 and 491.0 GB/s) were not reproduced as typical p50s today; the best runs came close (531.3 and 494.6 GB/s). MLX host timing is not the same clock as GPU timestamps, and its batched numbers include cache effects at `4096×4096`.
+
+#### 4. Two artifacts from 2026-12-18 that do not work
+
+- **`build/phase4/gemv_fp16_hand_sched.metallib`** (362 B, no `.agx.s` source). Compared with the no-tail kernel, it moves the two load waits (`68 00`, `48 00`) from right after each `half4` load to after the `iadd` and `icmp.ext`. It failed on every attempt with `Caused GPU Hang Error (kIOGPUCommandBufferCallbackErrorHang)`, or with `Discarded (victim of GPU error/recovery)` on the run right after a hang. The GPU recovered, and the next Metal GEMV run passed.
+- **`build/phase4/vec_add_hand.metallib`** / `vec_add_hand.agx` (134 B). It replaces Metal's 6-byte `fadd r1, r1, r2` (`19 03 1c 05 00 c0`) with the 4-byte compact form `19 03 18 05`. It loads, and then fails verification: `verify vec_add index 0: gpu 0.0 expected 1.0`. The compact form works inside the GEMV loop, where Metal itself emits it, but not in this spot as written. The cause is not isolated yet.
+
+### Inputs, outputs & raw AGX hex machine code
+
+- **`probe_add_const` / Milestone A inputs:** `src[i] = float(i)`, output starts zeroed, expected `float(i) + addend`, compared bit-exact.
+- **`vec_add` inputs:** `a[i] = float(i % 1024) * 0.001f`, `b[i] = 1.0f`, expected `a[i] + 1`, bit-exact.
+- **GEMV inputs:** as in Entry 03, `A` and `x` filled with exact multiples of `0.125` in `[-1, 1]`; first outputs `[192.796875, -127.375, -383.53125, -575.671875]` for `K = 4096`.
+
+**Milestone A, `build/phase4/rerun/standalone_branch_chain.agx` (156 B):**
+```text
+0000: 03 00 07 00 02 00 00 00 60 00 0e 00 00 00 06 00
+0010: 06 00 06 00 06 00 06 00 06 00 06 00 06 00 06 00
+0020: 06 00 06 00 06 00 06 00 06 00 06 00 06 00 06 00
+0030: 06 00 06 00 06 00 06 00 06 00 06 00 06 00 06 00
+0040: 0c a0 10 06 0a 0d 22 01 84 20 0f 05 54 01 0f 01   # 0x004e: jmp_exec_none exit
+0050: 54 44 00 00 00 00 00 00 67 00 44 02 00 00 20 00
+0060: 51 01 00 40 46 00 19 e5 34 03 80 c0 19 c1 35 03   # +10.0f, *2.0f
+0070: 80 c0 19 a1 35 03 80 c0 19 df 34 03 80 c0 19 d5   # *0.5f, +7.5f, +5.0f
+0080: 14 03 80 00 e7 00 54 02 01 00 21 00 51 00 00 90
+0090: 11 00 0f 06 04 01 00 00 0e 00 00 00               # 0x0092: exit
+```
+
+**No-tail GEMV, `build/phase4/rerun/gemv_fp16_hand_notail.agx` (362 B):**
+```text
+0000: 0c 88 09 27 60 00 00 80 1c 8a 08 27 67 20 44 00
+0010: 00 00 00 00 11 04 01 40 22 00 a7 10 54 12 00 00
+0020: 0a 00 f0 10 01 00 8b 01 0e 83 52 02 00 00 00 00
+0030: 0e 00 00 00 06 00 06 00 06 00 06 00 06 00 06 00
+0040: 0c a0 10 06 a7 10 54 04 03 00 16 00 f0 10 01 00
+0050: 0a 85 22 17 05 02 0f 05 54 01 0f 01 54 06 01 00   # 0x005a: jmp_exec_none exit, rel +0x106
+0060: 00 00 00 00 9f 00 54 0a 03 30 10 00 e0 22 08 00
+0070: 27 02 54 02 03 14 06 00 f0 10 01 00 3b 01 2f 9f
+0080: 10 02 00 00 00 00 27 00 54 00 03 14 04 00 f0 11
+0090: 01 00 0a 87 22 13 05 02 27 00 54 02 03 18 04 10
+00a0: f0 15 09 00 9f 01 54 00 02 00 00 50 17 04 5b 00
+00b0: 06 00 00 00 00 00 60 00 0f 05 54 01 0f 01 54 74
+00c0: 00 00 00 00 00 00 8b 06 01 00 0f 05 54 1a 67 00
+00d0: 24 0c 00 08 20 00 47 09 00 40 68 00 67 00 44 14   # half4 loads, waits kept next to loads
+00e0: 01 08 20 00 47 09 00 40 48 00 9f 01 54 10 03 40
+00f0: 40 88 15 04 0a 11 23 13 03 00 05 02 00 00 00 00
+0100: 60 00 e9 0c 3d 14 00 c0 69 0c 3e 14 98 1c 69 0e
+0110: 3a 16 69 0e 3e 16 98 0c 59 0b 18 0d 8f 04 54 02
+0120: 0f 00 54 ae ff ff ff ff ff 00 0f 06 24 02 00 00   # loop back to 0x00ce
+0130: 0f 06 04 01 00 00 3f 06 54 00 03 14 14 12 0a 07   # tail loop removed; simd_sum follows
+0140: 2b 80 06 00 07 02 00 00 0f 05 54 01 01 01 1c 81
+0150: 00 02 e7 00 54 00 02 02 21 00 41 00 00 10 11 00
+0160: 0f 06 04 02 00 00 0e 00 00 00                     # 0x0160: exit
+```
+
+**Round-trip `vec_add`, `build/phase4/rerun/vec_add.agx` (136 B):**
+```text
+0000: 03 00 07 00 02 00 00 00 60 00 0e 00 00 00 06 00
+0010: 06 00 06 00 06 00 06 00 06 00 06 00 06 00 06 00
+0020: 06 00 06 00 06 00 06 00 06 00 06 00 06 00 06 00
+0030: 06 00 06 00 06 00 06 00 06 00 06 00 06 00 06 00
+0040: 0c a0 10 06 0a 11 22 01 84 20 0f 05 54 01 67 00
+0050: 54 02 00 00 20 00 51 01 00 40 46 00 67 00 44 04
+0060: 01 00 20 00 51 01 00 40 46 00 19 03 1c 05 00 c0   # fadd r1, r1, r2
+0070: e7 00 54 02 02 00 21 00 51 00 00 90 11 00 0f 06
+0080: 04 01 00 00 0e 00 00 00
+```
+
+The round-trip `probe_add_const` (122 B) and `gemv_fp16_simd` (474 B) dumps are in Entries 01 and 03; the reassembled bytes match them exactly.
+
+### What surprised us
+
+- **Smaller was not faster.** Removing the 112-byte scalar tail saved 23.6% of the code and changed GEMV time by less than the noise between runs.
+- **Moving waits broke the kernel.** The `sched` variant kept the same instructions and only reordered the scoreboard waits, and it hung the GPU. On G16 the position of a `wait` relative to the instructions that consume the loaded registers matters, at least in this loop.
+- **A compact encoding is not portable across contexts.** The 4-byte `fadd` that Metal uses in the GEMV loop produced zeros when it replaced the 6-byte `fadd` in `vec_add`.
+- **Byte-exact round trips are necessary but not sufficient.** The round trips prove the assembler agrees with Metal's bytes. The failures above were found only by running on the device.
+- **The `4096×4096` p50 was unstable today.** Most runs measured about half the Entry 03 p50, for Metal-compiled and archived kernels alike, while best runs reached the old level. Comparisons between variants are only fair within interleaved runs on the same day.
+
+### How to explain this in 60 seconds
+
+Until now we edited a few instructions inside kernels that Metal had written. Now we write whole kernels as text. Each line names an instruction, and branches name a label instead of a byte offset. The assembler reads the file twice: first it counts bytes to learn where every label lands, then it writes the bytes and fills in each branch's distance to its label. We checked it by reassembling three of Metal's kernels, `probe_add_const`, `vec_add` and `gemv_fp16_simd`, and getting back exactly the same 122, 136 and 474 bytes, which then ran on the M4 Max with every element correct.
+
+Then we wrote a kernel Metal never produced: five arithmetic steps that add up to `+22.5`, with an early-exit branch to a label. It passed 4,096 of 4,096 exactly, and also passed when extra threads past the end of the buffer were dispatched. We also wrote a GEMV that drops Metal's scalar tail loop, 362 bytes against 474. It is correct when `K` is a multiple of 4 and wrong otherwise, and it is no faster than Metal's kernel. Two other experiments failed on the GPU: moving the memory waits hung it, and a 4-byte add in `vec_add` wrote zeros. The lesson is that the assembler can produce any bytes we ask for, so the device run is what decides whether those bytes are right.
 
 ---
 

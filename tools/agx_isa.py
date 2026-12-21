@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Experimental G16 (Apple M4 Max, subtype 0x01d3) AGX disassembler & mini assembler.
+"""Experimental G16 (Apple M4 Max, subtype 0x01d3) AGX disassembler & full-kernel assembler.
 
 Every opcode length, bitfield, and operand decoding here was experimentally
 verified via differential Metal shader probing on Hank's M4 Max (macOS 27.2,
@@ -9,12 +9,15 @@ verified is emitted as "unknown" rather than guessed.
 CLI:
   python3 tools/agx_isa.py disasm <archive.metallib | raw.agx>
   python3 tools/agx_isa.py asm "fadd r1, r1, 10.0; fmul r1, r1, 2.0"
+  python3 tools/agx_isa.py asm --file kernels/agx/vec_add.agx.s --out out.agx
+  python3 tools/agx_isa.py asm --file kernels/agx/vec_add.agx.s --patch carrier.metallib --patch-out out.metallib
 """
 
 from __future__ import annotations
 
 import argparse
 import math
+import re
 import struct
 import sys
 from dataclasses import dataclass
@@ -87,9 +90,26 @@ def _check_reg(r: int, name: str, max_reg: int = 15) -> None:
         raise ValueError(f"{name} must be in 0..{max_reg}, got {r}")
 
 
+def _check_bytes(b: bytes, length: int, name: str) -> None:
+    if len(b) != length:
+        raise ValueError(f"{name} must be {length} bytes, got {len(b)}")
+
+
 def encode_nop() -> bytes:
     """2-byte G16 nop / alignment pad (06 00)."""
     return b"\x06\x00"
+
+
+def encode_nop_zero() -> bytes:
+    """4-byte G16 zero barrier/pad (00 00 00 00)."""
+    return b"\x00\x00\x00\x00"
+
+
+def encode_wait(code: int) -> bytes:
+    """2-byte G16 scoreboard wait (<code:u8> 00)."""
+    if not (0 <= code <= 0xFF):
+        raise ValueError(f"wait code out of range: {code:#x}")
+    return bytes([code, 0x00])
 
 
 def encode_stop() -> bytes:
@@ -97,8 +117,22 @@ def encode_stop() -> bytes:
     return b"\x0e\x00\x00\x00"
 
 
+def encode_uniform_load(slot: int, length: int) -> bytes:
+    """8-byte G16 constant-program uniform_load (03 00 <slot> 00 <len> 00 00 00)."""
+    return bytes([0x03, 0x00, slot & 0xFF, 0x00, length & 0xFF, 0x00, 0x00, 0x00])
+
+
+def encode_cp_setup(payload: bytes) -> bytes:
+    """Constant-program preamble instruction (8B 0c 88 <6B> or 4B 1c 8a <2B>)."""
+    if len(payload) == 6:
+        return b"\x0c\x88" + payload
+    if len(payload) == 2:
+        return b"\x1c\x8a" + payload
+    raise ValueError(f"cp_setup payload must be 2 or 6 bytes, got {len(payload)}")
+
+
 def encode_get_sr_tid(dst: int = 0) -> bytes:
-    """4-byte G16 get_sr r<dst>, tid.x (0c a0 10 06 for r0, 1c a0 10 06 for r1)."""
+    """4-byte G16 get_sr r<dst>, sr_tid.x (0c a0 10 06 for r0, 1c a0 10 06 for r1)."""
     _check_reg(dst, "dst")
     return bytes([((dst & 0xF) << 4) | 0x0C, 0xA0, 0x10, 0x06])
 
@@ -244,24 +278,237 @@ def encode_ffma_reg(dst: int, src0: int, src1: int, src2: int) -> bytes:
     ])
 
 
+def encode_fmul_f16(dst: int, src0: int, src1: int) -> bytes:
+    """6-byte G16 mixed-precision fmul.f16 r<dst>, r<src0>l.f16, r<src1>l.f16."""
+    _check_reg(dst, "dst")
+    _check_reg(src0, "src0", 63)
+    _check_reg(src1, "src1", 63)
+    return bytes([
+        ((dst & 0xF) << 4) | 0x09,
+        (src0 & 0x7F) << 1,
+        0x3D,
+        (src1 & 0x7F) << 1,
+        0x00,
+        0xC0,
+    ])
+
+
+def encode_ffma_f16_hi(dst: int, src0: int, src1: int, acc: int) -> bytes:
+    """6-byte G16 hi-half ffma.f16 r<dst>, r<src0>h.f16, r<src1>h.f16, r<acc>."""
+    _check_reg(dst, "dst")
+    _check_reg(src0, "src0", 63)
+    _check_reg(src1, "src1", 63)
+    _check_reg(acc, "acc", 63)
+    return bytes([
+        ((dst & 0xF) << 4) | 0x09,
+        (src0 & 0x7F) << 1,
+        0x3E,
+        (src1 & 0x7F) << 1,
+        0x98,
+        (acc & 0x7F) << 1,
+    ])
+
+
+def encode_ffma_f16_compact(dst: int, src0: int, src1: int) -> bytes:
+    """4-byte compact lo-half ffma.f16 r<dst>, r<src0>l.f16, r<src1>l.f16, r<dst>."""
+    _check_reg(dst, "dst")
+    _check_reg(src0, "src0", 63)
+    _check_reg(src1, "src1", 63)
+    return bytes([
+        ((dst & 0xF) << 4) | 0x09,
+        (src0 & 0x7F) << 1,
+        0x3A,
+        (src1 & 0x7F) << 1,
+    ])
+
+
+def encode_ffma_f16(dst: int, src0: int, src1: int, acc: int) -> bytes:
+    """8-byte lo-half ffma.f16 r<dst>, r<src0>l.f16, r<src1>l.f16, r<acc>."""
+    _check_reg(dst, "dst")
+    _check_reg(src0, "src0", 63)
+    _check_reg(src1, "src1", 63)
+    _check_reg(acc, "acc", 63)
+    return bytes([
+        ((dst & 0xF) << 4) | 0x09,
+        (src0 & 0x7F) << 1,
+        0x3E,
+        (src1 & 0x7F) << 1,
+        0x81,
+        (acc & 0x7F) << 1,
+        0x02,
+        0xC0,
+    ])
+
+
+def encode_simd_sum(dst: int, src: int) -> bytes:
+    """8-byte G16 hardware 32-lane FP32 reduction simd_sum r<dst>, r<src>."""
+    _check_reg(dst, "dst", 63)
+    _check_reg(src, "src", 63)
+    return bytes([0x3F, 0x06, 0x54, (dst & 0x7F) << 1, 0x03, (src & 0x3F) << 2, 0x14, 0x12])
+
+
+def encode_f2f16(dst: int, src: int) -> bytes:
+    """6-byte G16 FP32 -> FP16 convert f2f16 r<dst>l.f16, r<src>."""
+    _check_reg(dst, "dst")
+    _check_reg(src, "src", 63)
+    return bytes([((dst & 0xF) << 4) | 0x01, ((src & 0x7F) << 1) | 1, 0x1C, 0x81, 0x00, 0x02])
+
+
 def encode_if_exec(nest: int = 1) -> bytes:
     """4-byte G16 if_exec <nest> (0f 05 54 <nest>)."""
     return bytes([0x0F, 0x05, 0x54, nest & 0xFF])
 
 
-def encode_pop_exec(count: int = 1) -> bytes:
-    """6-byte G16 pop_exec <count> (0f 06 04 <count> 00 00)."""
-    return bytes([0x0F, 0x06, 0x04, count & 0xFF, 0x00, 0x00])
+def encode_loop_begin(mode: int = 0x1A) -> bytes:
+    """4-byte G16 loop_begin <mode> (0f 05 54 <mode>)."""
+    return bytes([0x0F, 0x05, 0x54, mode & 0xFF])
+
+
+def encode_while_exec(nest: int = 2) -> bytes:
+    """4-byte G16 while_exec <nest> (8f 04 54 <nest>)."""
+    return bytes([0x8F, 0x04, 0x54, nest & 0xFF])
+
+
+def encode_pop_exec(count: int = 1, *, flags: int = 0x04) -> bytes:
+    """6-byte G16 pop_exec <count> (0f 06 <flags> <count> 00 00)."""
+    if flags not in (0x04, 0x24):
+        raise ValueError(f"pop_exec flags must be 0x04 or 0x24, got {flags:#x}")
+    return bytes([0x0F, 0x06, flags, count & 0xFF, 0x00, 0x00])
 
 
 def encode_jmp_exec_none(rel_bytes: int) -> bytes:
-    """10-byte G16 forward conditional branch jmp_exec_none <rel>."""
-    return b"\x0f\x01\x54" + struct.pack("<i", rel_bytes) + b"\x00\x00\x00"
+    """10-byte G16 conditional branch jmp_exec_none <rel> (signed 48-bit PC-relative)."""
+    return b"\x0f\x01\x54" + struct.pack("<q", rel_bytes)[:6] + b"\x00"
 
 
 def encode_jmp_exec_any(rel_bytes: int) -> bytes:
-    """10-byte G16 backward loop branch jmp_exec_any <rel>."""
-    return b"\x0f\x00\x54" + struct.pack("<i", rel_bytes) + b"\xff\xff\x00"
+    """10-byte G16 conditional branch jmp_exec_any <rel> (signed 48-bit PC-relative)."""
+    return b"\x0f\x00\x54" + struct.pack("<q", rel_bytes)[:6] + b"\x00"
+
+
+def encode_icmp(src0_code: int, src1_code: int, mode: int = 0x8420) -> bytes:
+    """6-byte G16 integer compare setting exec predicate (0a <s0> 22 <s1> <m_hi> <m_lo>)."""
+    return bytes([0x0A, src0_code & 0xFF, 0x22, src1_code & 0xFF, (mode >> 8) & 0xFF, mode & 0xFF])
+
+
+def encode_icmp_ext(
+    src0_code: int,
+    src1_code: int,
+    ext: int = 0x0300,
+    mode: int = 0x0502,
+) -> bytes:
+    """8-byte extended G16 loop-bound compare (0a <s0> 23 <s1> <ext:be16> <mode:be16>)."""
+    return bytes([
+        0x0A,
+        src0_code & 0xFF,
+        0x23,
+        src1_code & 0xFF,
+        (ext >> 8) & 0xFF,
+        ext & 0xFF,
+        (mode >> 8) & 0xFF,
+        mode & 0xFF,
+    ])
+
+
+def encode_icmp_eq_zero(reg: int) -> bytes:
+    """10-byte G16 equality compare against 0 (icmp.eq r<reg>, 0)."""
+    _check_reg(reg, "reg", 63)
+    return bytes([0x0A, ((reg & 0x7F) << 1) | 1, 0x2B, 0x80, 0x06, 0x00, 0x07, 0x02, 0x00, 0x00])
+
+
+_LOAD_FMT_BYTES: dict[str, bytes] = {
+    "f32": b"\x51\x01",
+    "f32x2": b"\x59\x01",
+    "f16x4": b"\x47\x09",
+    "f16x4.lo": b"\x47\x01",
+    "f16": b"\x41\x01",
+    "u32x2": b"\x11\x04",
+}
+
+_STORE_FMT_BYTES: dict[str, bytes] = {
+    "f32": b"\x51\x00",
+    "f32.alt": b"\x11\x00",
+    "f16": b"\x41\x00",
+}
+
+
+def encode_device_load(
+    kind: str,
+    dst: int,
+    buf: int,
+    *,
+    b1: int = 0x00,
+    b2: int = 0x44,
+    addr: bytes = b"\x00\x20\x00",
+    cache: bytes = b"\x00\x40",
+) -> bytes:
+    """12-byte G16 device_load.<kind> r<dst>, [buf<buf> + idx]."""
+    _check_reg(dst, "dst", 63)
+    _check_bytes(addr, 3, "addr")
+    _check_bytes(cache, 2, "cache")
+    if kind not in _LOAD_FMT_BYTES:
+        raise ValueError(f"unsupported device_load kind: {kind!r}")
+    return bytes([0x67, b1 & 0xFF, b2 & 0xFF, (dst & 0x7F) << 1, buf & 0xFF]) + addr + _LOAD_FMT_BYTES[kind] + cache
+
+
+def encode_device_store(
+    kind: str,
+    buf: int,
+    src: int,
+    *,
+    b1: int = 0x00,
+    b2: int = 0x54,
+    addr: bytes = b"\x00\x21\x00",
+    cache: bytes = b"\x00\x90",
+) -> bytes:
+    """12-byte G16 device_store.<kind> [buf<buf> + idx], r<src>."""
+    _check_reg(src, "src", 63)
+    _check_bytes(addr, 3, "addr")
+    _check_bytes(cache, 2, "cache")
+    if kind not in _STORE_FMT_BYTES:
+        raise ValueError(f"unsupported device_store kind: {kind!r}")
+    return bytes([0xE7, b1 & 0xFF, b2 & 0xFF, (src & 0x7F) << 1, buf & 0xFF]) + addr + _STORE_FMT_BYTES[kind] + cache
+
+
+def encode_mov_imm_zero(dst: int, *, tail: bytes = b"\x00\x06\x00") -> bytes:
+    """4-byte G16 zero-init register (e.g. 5b 00 06 00 for r5, 8b 06 01 00 for r8)."""
+    _check_reg(dst, "dst")
+    _check_bytes(tail, 3, "tail")
+    return bytes([((dst & 0xF) << 4) | 0x0B]) + tail
+
+
+def encode_ushr_bfi(dst: int, raw: bytes) -> bytes:
+    """12-byte G16 ushr_bfi r<dst>, <8B payload>."""
+    _check_reg(dst, "dst", 63)
+    _check_bytes(raw, 8, "raw")
+    return bytes([0xA7, 0x10, 0x54, (dst & 0x7F) << 1]) + raw
+
+
+def encode_shl_addr(dst: int, raw: bytes, *, b1: int = 0x00) -> bytes:
+    """12-byte G16 shl_addr r<dst>, <8B payload>."""
+    _check_reg(dst, "dst", 63)
+    _check_bytes(raw, 8, "raw")
+    return bytes([0x27, b1 & 0xFF, 0x54, (dst & 0x7F) << 1]) + raw
+
+
+def encode_imad64(dst: int, raw: bytes) -> bytes:
+    """12-byte G16 64-bit integer multiply-add imad64 r<dst>, <8B payload>."""
+    _check_reg(dst, "dst", 63)
+    _check_bytes(raw, 8, "raw")
+    return bytes([0x9F, 0x00, 0x54, (dst & 0x7F) << 1]) + raw
+
+
+def encode_iadd(dst: int, raw: bytes) -> bytes:
+    """10-byte G16 integer add / loop stride iadd r<dst>, <6B payload>."""
+    _check_reg(dst, "dst", 63)
+    _check_bytes(raw, 6, "raw")
+    return bytes([0x9F, 0x01, 0x54, (dst & 0x7F) << 1]) + raw
+
+
+def encode_and_mask(head: bytes) -> bytes:
+    """10-byte G16 bitwise mask instruction (<6B head> 00 00 00 00)."""
+    _check_bytes(head, 6, "head")
+    return head + b"\x00\x00\x00\x00"
 
 
 # ---------------------------------------------------------------------------
@@ -328,7 +575,7 @@ def _decode_one(data: bytes, off: int, end: int) -> Instruction:
     if rem >= 10 and b0 == 0x0F and b1 == 0x01 and data[off + 2] == 0x54:
         rel = struct.unpack_from("<i", data, off + 3)[0]
         target = off + rel
-        return Instruction(off, data[off:off + 10], "jmp_exec_none", f"0x{target:04x}", f"rel=+0x{rel:x}")
+        return Instruction(off, data[off:off + 10], "jmp_exec_none", f"0x{target:04x}", f"rel={rel:+#x}")
 
     if rem >= 10 and b0 == 0x0F and b1 == 0x00 and data[off + 2] == 0x54:
         rel = struct.unpack_from("<i", data, off + 3)[0]
@@ -487,74 +734,336 @@ def disasm_binary(data: bytes, symbols: dict[str, int] | None = None) -> dict[st
 
 
 # ---------------------------------------------------------------------------
-# Mini Assembler Parser
+# Full-Kernel Two-Pass Symbolic Assembler
 # ---------------------------------------------------------------------------
 
+_LABEL_RE = re.compile(r"^([A-Za-z_.][A-Za-z0-9_.]*):(.*)$")
+
+
 def _parse_reg(tok: str) -> int:
-    tok = tok.strip().lower()
-    if not tok.startswith("r") or not tok[1:].isdigit():
-        raise ValueError(f"expected register rN, got {tok!r}")
-    return int(tok[1:])
+    t = tok.strip().lower().split(".", 1)[0]
+    if t.endswith(("l", "h")) and len(t) > 2 and t[1:-1].isdigit():
+        t = t[:-1]
+    if not t or t[0] not in ("r", "u") or not t[1:].isdigit():
+        raise ValueError(f"expected register rN/uN, got {tok!r}")
+    return int(t[1:])
+
+
+def _parse_buf(tok: str) -> int:
+    t = tok.strip().lower()
+    if t.startswith("[") and t.endswith("]"):
+        t = t[1:-1].strip()
+    if "+" in t:
+        t = t.split("+", 1)[0].strip()
+    if t.startswith("buf") and t[3:].isdigit():
+        return int(t[3:])
+    return int(t, 0)
+
+
+def _parse_icmp_operand(tok: str) -> int:
+    t = tok.strip().lower()
+    if t.startswith(("r", "u")) and t[1:].isdigit():
+        return (int(t[1:]) << 1) | 1
+    return int(t, 0)
 
 
 def _parse_float(tok: str) -> float:
     return float(tok.strip().lower().rstrip("f"))
 
 
-def assemble_line(line: str) -> bytes:
-    line = line.split(";", 1)[0].strip()
+def _parse_hex(tok: str) -> bytes:
+    return bytes.fromhex(tok.strip().replace("_", "").replace(" ", ""))
+
+
+def _split_pos_and_kw(args: list[str]) -> tuple[list[str], dict[str, str]]:
+    pos: list[str] = []
+    kw: dict[str, str] = {}
+    for a in args:
+        if "=" in a:
+            k, v = a.split("=", 1)
+            kw[k.strip().lower()] = v.strip()
+        else:
+            pos.append(a.strip())
+    return pos, kw
+
+
+def _strip_comment(line: str) -> str:
+    for marker in ("//", "#", ";"):
+        if marker in line:
+            line = line.split(marker, 1)[0]
+    return line.strip()
+
+
+def assemble_line(
+    line: str,
+    *,
+    offset: int = 0,
+    labels: dict[str, int] | None = None,
+) -> bytes:
+    """Assemble a single G16 instruction line into machine bytes."""
+    line = _strip_comment(line)
     if not line:
         return b""
     parts = line.split(None, 1)
     mnem = parts[0].lower()
-    args = [a.strip() for a in parts[1].split(",")] if len(parts) > 1 else []
+    raw_args = [a.strip() for a in parts[1].split(",")] if len(parts) > 1 else []
+    pos, kw = _split_pos_and_kw(raw_args)
 
     if mnem == "nop":
         return encode_nop()
+    if mnem == "nop.zero":
+        return encode_nop_zero()
     if mnem == "stop":
         return encode_stop()
-    if mnem == "get_sr_tid":
-        return encode_get_sr_tid(_parse_reg(args[0]) if args else 0)
+    if mnem == "wait":
+        return encode_wait(int(pos[0], 0))
+    if mnem == "uniform_load":
+        slot = int(kw["slot"], 0) if "slot" in kw else int(pos[0], 0)
+        length = int(kw["len"], 0) if "len" in kw else int(pos[1], 0)
+        return encode_uniform_load(slot, length)
+    if mnem == "cp_setup":
+        return encode_cp_setup(_parse_hex(pos[0]))
+    if mnem in ("get_sr_tid", "get_sr"):
+        return encode_get_sr_tid(_parse_reg(pos[0]) if pos else 0)
     if mnem == "if_exec":
-        return encode_if_exec(int(args[0], 0) if args else 1)
-    if mnem == "pop_exec":
-        return encode_pop_exec(int(args[0], 0) if args else 1)
+        val = kw.get("nest", pos[0] if pos else "1")
+        return encode_if_exec(int(val, 0))
+    if mnem == "loop_begin":
+        return encode_loop_begin(int(pos[0], 0) if pos else 0x1A)
+    if mnem == "while_exec":
+        val = kw.get("nest", pos[0] if pos else "2")
+        return encode_while_exec(int(val, 0))
+    if mnem in ("pop_exec", "pop_exec.24"):
+        cnt = int(pos[0], 0) if pos else 1
+        flags = 0x24 if mnem == "pop_exec.24" else int(kw.get("flags", "0x04"), 0)
+        return encode_pop_exec(cnt, flags=flags)
+
+    if mnem in ("jmp_exec_none", "jmp_exec_any"):
+        target_tok = pos[0]
+        if labels is not None and target_tok in labels:
+            rel = labels[target_tok] - offset
+        else:
+            try:
+                rel = int(target_tok, 0)
+            except ValueError:
+                if labels is None:
+                    rel = 0
+                else:
+                    raise ValueError(f"undefined branch target label: {target_tok!r}")
+        return encode_jmp_exec_none(rel) if mnem == "jmp_exec_none" else encode_jmp_exec_any(rel)
+
+    if mnem == "icmp":
+        s0 = _parse_icmp_operand(pos[0])
+        s1 = _parse_icmp_operand(pos[1])
+        mode = int(kw["mode"], 0) if "mode" in kw else (int(pos[2], 0) if len(pos) >= 3 else 0x8420)
+        return encode_icmp(s0, s1, mode=mode)
+    if mnem == "icmp.ext":
+        s0 = _parse_icmp_operand(pos[0])
+        s1 = _parse_icmp_operand(pos[1])
+        ext = int(kw["ext"], 0) if "ext" in kw else (int(pos[2], 0) if len(pos) >= 3 else 0x0300)
+        mode = int(kw["mode"], 0) if "mode" in kw else (int(pos[3], 0) if len(pos) >= 4 else 0x0502)
+        return encode_icmp_ext(s0, s1, ext=ext, mode=mode)
+    if mnem == "icmp.eq":
+        return encode_icmp_eq_zero(_parse_reg(pos[0]))
+
+    if mnem.startswith("device_load."):
+        kind = mnem.split(".", 1)[1]
+        dst = _parse_reg(pos[0])
+        buf = _parse_buf(pos[1])
+        b1 = int(kw.get("b1", "0x00"), 0)
+        b2 = int(kw.get("b2", "0x44"), 0)
+        addr = _parse_hex(kw["addr"]) if "addr" in kw else b"\x00\x20\x00"
+        cache = _parse_hex(kw["cache"]) if "cache" in kw else b"\x00\x40"
+        return encode_device_load(kind, dst, buf, b1=b1, b2=b2, addr=addr, cache=cache)
+
+    if mnem.startswith("device_store."):
+        kind = mnem.split(".", 1)[1]
+        buf = _parse_buf(pos[0])
+        src = _parse_reg(pos[1])
+        b1 = int(kw.get("b1", "0x00"), 0)
+        b2 = int(kw.get("b2", "0x54"), 0)
+        addr = _parse_hex(kw["addr"]) if "addr" in kw else b"\x00\x21\x00"
+        cache = _parse_hex(kw["cache"]) if "cache" in kw else b"\x00\x90"
+        return encode_device_store(kind, buf, src, b1=b1, b2=b2, addr=addr, cache=cache)
+
     if mnem in ("fadd", "fadd.keep", "fadd.nolast", "fadd.compact"):
-        dst, s0 = _parse_reg(args[0]), _parse_reg(args[1])
+        dst, s0 = _parse_reg(pos[0]), _parse_reg(pos[1])
         if mnem == "fadd.compact":
-            return encode_fadd_compact(dst, s0, _parse_reg(args[2]))
-        if args[2].lower().startswith("r"):
-            return encode_fadd_reg(dst, s0, _parse_reg(args[2]), last_use=(mnem != "fadd.nolast"))
+            return encode_fadd_compact(dst, s0, _parse_reg(pos[2]))
+        if pos[2].lower().startswith("r"):
+            return encode_fadd_reg(dst, s0, _parse_reg(pos[2]), last_use=(mnem != "fadd.nolast"))
         return encode_fadd_imm(
-            dst, s0, _parse_float(args[2]),
+            dst, s0, _parse_float(pos[2]),
             keep=(mnem == "fadd.keep"),
             last_use=(mnem != "fadd.nolast"),
         )
+
     if mnem in ("fmul", "fmul.keep", "fmul.nolast"):
-        dst, s0 = _parse_reg(args[0]), _parse_reg(args[1])
-        if args[2].lower().startswith("r"):
-            return encode_fmul_reg(dst, s0, _parse_reg(args[2]), last_use=(mnem != "fmul.nolast"))
+        dst, s0 = _parse_reg(pos[0]), _parse_reg(pos[1])
+        if pos[2].lower().startswith("r"):
+            return encode_fmul_reg(dst, s0, _parse_reg(pos[2]), last_use=(mnem != "fmul.nolast"))
         return encode_fmul_imm(
-            dst, s0, _parse_float(args[2]),
+            dst, s0, _parse_float(pos[2]),
             keep=(mnem == "fmul.keep"),
             last_use=(mnem != "fmul.nolast"),
         )
+
+    if mnem == "fmul.f16":
+        return encode_fmul_f16(_parse_reg(pos[0]), _parse_reg(pos[1]), _parse_reg(pos[2]))
+
+    if mnem == "ffma.f16.hi":
+        return encode_ffma_f16_hi(_parse_reg(pos[0]), _parse_reg(pos[1]), _parse_reg(pos[2]), _parse_reg(pos[3]))
+
+    if mnem == "ffma.f16.compact":
+        return encode_ffma_f16_compact(_parse_reg(pos[0]), _parse_reg(pos[1]), _parse_reg(pos[2]))
+
+    if mnem == "ffma.f16":
+        return encode_ffma_f16(_parse_reg(pos[0]), _parse_reg(pos[1]), _parse_reg(pos[2]), _parse_reg(pos[3]))
+
     if mnem == "ffma":
-        dst, s0 = _parse_reg(args[0]), _parse_reg(args[1])
-        a2, a3 = args[2], args[3]
+        dst, s0 = _parse_reg(pos[0]), _parse_reg(pos[1])
+        a2, a3 = pos[2], pos[3]
         if a2.lower().startswith("r") and a3.lower().startswith("r"):
             return encode_ffma_reg(dst, s0, _parse_reg(a2), _parse_reg(a3))
         if a2.lower().startswith("r"):
             return encode_ffma_reg_imm(dst, s0, _parse_reg(a2), _parse_float(a3))
         return encode_ffma_imm(dst, s0, _parse_float(a2), _parse_float(a3))
+
+    if mnem == "simd_sum":
+        return encode_simd_sum(_parse_reg(pos[0]), _parse_reg(pos[1]))
+
+    if mnem == "f2f16":
+        return encode_f2f16(_parse_reg(pos[0]), _parse_reg(pos[1]))
+
+    if mnem == "mov_imm.zero":
+        dst = _parse_reg(pos[0])
+        tail = _parse_hex(kw["tail"]) if "tail" in kw else b"\x00\x06\x00"
+        return encode_mov_imm_zero(dst, tail=tail)
+
+    if mnem == "ushr_bfi":
+        raw = _parse_hex(kw["raw"] if "raw" in kw else pos[1])
+        return encode_ushr_bfi(_parse_reg(pos[0]), raw)
+
+    if mnem == "shl_addr":
+        raw = _parse_hex(kw["raw"] if "raw" in kw else pos[1])
+        b1 = int(kw.get("b1", "0x00"), 0)
+        return encode_shl_addr(_parse_reg(pos[0]), raw, b1=b1)
+
+    if mnem == "imad64":
+        raw = _parse_hex(kw["raw"] if "raw" in kw else pos[1])
+        return encode_imad64(_parse_reg(pos[0]), raw)
+
+    if mnem == "iadd":
+        raw = _parse_hex(kw["raw"] if "raw" in kw else pos[1])
+        return encode_iadd(_parse_reg(pos[0]), raw)
+
+    if mnem == "and_mask":
+        return encode_and_mask(_parse_hex(pos[0]))
+
     raise ValueError(f"unsupported mnemonic for assembly: {mnem!r}")
 
 
-def assemble(program: str) -> bytes:
+def _pad_nops(target_bytes: int) -> bytes:
+    if target_bytes < 0:
+        raise ValueError(f"cannot pad backward by {target_bytes} bytes")
+    if target_bytes % 2 != 0:
+        raise ValueError(f"alignment/org padding must be even (2B nop), got {target_bytes}")
+    return encode_nop() * (target_bytes // 2)
+
+
+def assemble_kernel(source: str) -> tuple[bytes, dict[str, int]]:
+    """Two-pass symbolic G16 AGX kernel assembler.
+
+    Supports:
+      - Symbolic labels (exit:, vec_loop:, _agc.main:)
+      - Directives .align <N> and .org <offset> (padded with 2-byte nop 06 00)
+      - PC-relative branch resolution for jmp_exec_none <label> and jmp_exec_any <label>
+      - #, //, and ; comments in multi-line source
+
+    Returns (machine_code_bytes, labels_dict).
+    """
+    items: list[tuple[str, str]] = []
+    for raw_line in source.splitlines():
+        line = _strip_comment(raw_line)
+        if not line:
+            continue
+        while True:
+            m = _LABEL_RE.match(line)
+            if not m:
+                break
+            items.append(("label", m.group(1)))
+            line = m.group(2).strip()
+            if not line:
+                break
+        if not line:
+            continue
+        if line.startswith("."):
+            items.append(("directive", line))
+        else:
+            items.append(("insn", line))
+
+    # Pass 1: compute byte offsets and collect labels
+    labels: dict[str, int] = {}
+    off = 0
+    for kind, text in items:
+        if kind == "label":
+            if text in labels:
+                raise ValueError(f"duplicate label: {text!r}")
+            labels[text] = off
+        elif kind == "directive":
+            parts = text.split()
+            d = parts[0].lower()
+            if d == ".align":
+                align = int(parts[1], 0)
+                if align <= 0 or (align % 2 != 0):
+                    raise ValueError(f".align requires positive even alignment, got {align}")
+                rem = off % align
+                if rem:
+                    off += align - rem
+            elif d == ".org":
+                target = int(parts[1], 0)
+                if target < off:
+                    raise ValueError(f".org 0x{target:x} is behind current offset 0x{off:x}")
+                off = target
+            else:
+                raise ValueError(f"unsupported directive: {d!r}")
+        else:
+            encoded = assemble_line(text, offset=off, labels=None)
+            off += len(encoded)
+
+    # Pass 2: emit bytes with resolved branch targets
     out = bytearray()
-    for chunk in program.replace(";", "\n").splitlines():
-        out.extend(assemble_line(chunk))
-    return bytes(out)
+    for kind, text in items:
+        if kind == "label":
+            continue
+        if kind == "directive":
+            parts = text.split()
+            d = parts[0].lower()
+            if d == ".align":
+                align = int(parts[1], 0)
+                rem = len(out) % align
+                if rem:
+                    out.extend(_pad_nops(align - rem))
+            elif d == ".org":
+                target = int(parts[1], 0)
+                out.extend(_pad_nops(target - len(out)))
+        else:
+            out.extend(assemble_line(text, offset=len(out), labels=labels))
+
+    return bytes(out), labels
+
+
+def assemble(program: str) -> bytes:
+    """Assemble either a semicolon-separated one-liner or a multi-line symbolic kernel."""
+    if "\n" in program:
+        code, _ = assemble_kernel(program)
+        return code
+    if ";" in program:
+        lines = [chunk.strip() for chunk in program.split(";") if chunk.strip()]
+        code, _ = assemble_kernel("\n".join(lines))
+        return code
+    code, _ = assemble_kernel(program)
+    return code
 
 
 def _load_target(path: Path) -> tuple[bytes, dict[str, int] | None]:
@@ -571,15 +1080,19 @@ def _load_target(path: Path) -> tuple[bytes, dict[str, int] | None]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="G16 AGX disassembler & mini assembler")
+    parser = argparse.ArgumentParser(description="G16 AGX disassembler & full-kernel assembler")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_dis = sub.add_parser("disasm", help="Disassemble an MTLBinaryArchive or raw .agx file")
     p_dis.add_argument("path", type=Path)
 
-    p_asm = sub.add_parser("asm", help="Assemble G16 instructions into hex bytes")
-    p_asm.add_argument("program", help="Semicolon-separated instructions")
-    p_asm.add_argument("--out", type=Path, help="Optional binary output path")
+    p_asm = sub.add_parser("asm", help="Assemble G16 instructions or a .agx.s file into bytes")
+    p_asm.add_argument("program", nargs="?", help="Semicolon-separated instructions (omit when using --file)")
+    p_asm.add_argument("--file", type=Path, help="Path to multi-line symbolic .agx.s file")
+    p_asm.add_argument("--out", type=Path, help="Optional raw .agx output path")
+    p_asm.add_argument("--patch", type=Path, help="Optional carrier .metallib to patch with assembled __TEXT,__text")
+    p_asm.add_argument("--patch-out", type=Path, help="Output path for patched .metallib (required with --patch)")
+    p_asm.add_argument("--pad", default="00", help="Hex pad byte pattern when patching a smaller __TEXT,__text (default: 00)")
 
     args = parser.parse_args(argv)
     if args.cmd == "disasm":
@@ -600,9 +1113,41 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "asm":
-        encoded = assemble(args.program)
+        if args.file:
+            encoded, labels = assemble_kernel(args.file.read_text(encoding="utf-8"))
+        elif args.program is not None:
+            encoded = assemble(args.program)
+            labels = {}
+        else:
+            raise SystemExit("asm requires either a program string or --file")
+
         if args.out:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
             args.out.write_bytes(encoded)
+
+        if args.patch:
+            if not args.patch_out:
+                raise SystemExit("--patch requires --patch-out")
+            arch = agx_archive.load(args.patch)
+            if not arch.blobs:
+                raise SystemExit(f"no AGX code blob found in {args.patch}")
+            blob = arch.blobs[0]
+            pad_bytes = bytes.fromhex(args.pad)
+            if len(encoded) > len(blob.data):
+                raise SystemExit(f"assembled code ({len(encoded)} B) exceeds carrier __TEXT,__text ({len(blob.data)} B)")
+            if len(encoded) < len(blob.data):
+                rem = len(blob.data) - len(encoded)
+                padded = encoded + (pad_bytes * ((rem + len(pad_bytes) - 1) // len(pad_bytes)))[:rem]
+            else:
+                padded = encoded
+            patched = agx_archive.splice_patch(blob, arch, padded)
+            args.patch_out.parent.mkdir(parents=True, exist_ok=True)
+            args.patch_out.write_bytes(patched)
+            print(f"patched {args.patch_out} ({len(encoded)}/{len(blob.data)} __TEXT,__text bytes)")
+
+        if labels:
+            lbl_str = ", ".join(f"{k}=0x{v:04x}" for k, v in labels.items())
+            print(f"labels: {lbl_str}")
         print(f"{len(encoded)} bytes: {encoded.hex(' ')}")
         return 0
 
