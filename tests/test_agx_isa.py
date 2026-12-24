@@ -244,5 +244,32 @@ class TestDisassembler(unittest.TestCase):
         self.assertTrue(any(i.mnemonic == "device_load.f16x4" for i in main))
 
 
+class TestEntry06Rules(unittest.TestCase):
+    def test_load_suffix_and_scoreboard_wait_comments(self) -> None:
+        def cmt(hexs: str) -> str:
+            return agx_isa.disasm_region(bytes.fromhex(hexs))[0].comment
+        self.assertIn("load suffix", cmt("6800"))
+        self.assertIn("load suffix", cmt("4600"))
+        self.assertIn("scoreboard wait", cmt("6000"))
+
+    def test_compact_fadd_is_short_form_of_register_fadd(self) -> None:
+        compact = agx_isa.encode_fadd_compact(1, 1, 2)
+        long_nolast = agx_isa.encode_fadd_reg(1, 1, 2, last_use=False)
+        self.assertEqual(compact, bytes.fromhex("19031805"))
+        self.assertEqual(long_nolast, compact[:2] + bytes([compact[2] | 0x04]) + compact[3:] + b"\x00\x00")
+        self.assertEqual(agx_isa.encode_fadd_compact(5, 5, 6), bytes.fromhex("590b180d"))
+        ins = agx_isa.disasm_region(compact)[0]
+        self.assertEqual((ins.mnemonic, ins.size), ("fadd", 4))
+
+    def test_gemv_load_suffixes_immediately_follow_loads(self) -> None:
+        path = REPO_ROOT / "build/phase2/gemv_fp16_simd.agx"
+        if not path.exists():
+            self.skipTest("build/phase2/gemv_fp16_simd.agx not present")
+        main = agx_isa.disasm_binary(path.read_bytes())["_agc.main"]
+        for prev, cur in zip(main, main[1:]):
+            if cur.mnemonic == "wait" and cur.raw[0] in (0x44, 0x46, 0x48, 0x64, 0x68):
+                self.assertTrue(prev.mnemonic.startswith("device_load"), hex(cur.offset))
+
+
 if __name__ == "__main__":
     unittest.main()

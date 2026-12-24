@@ -106,7 +106,12 @@ def encode_nop_zero() -> bytes:
 
 
 def encode_wait(code: int) -> bytes:
-    """2-byte G16 scoreboard wait (<code:u8> 00)."""
+    """2-byte G16 word `<code:u8> 00`.
+
+    0x60 is a standalone scoreboard wait. 0x44/0x46/0x48/0x64/0x68 are the
+    trailing 2 bytes of the device_load in front of them and must stay adjacent
+    to it (separating or moving them hangs the GPU). See Entry 06.
+    """
     if not (0 <= code <= 0xFF):
         raise ValueError(f"wait code out of range: {code:#x}")
     return bytes([code, 0x00])
@@ -208,7 +213,14 @@ def encode_fmul_reg(dst: int, src0: int, src1: int, *, last_use: bool = True) ->
 
 
 def encode_fadd_compact(dst: int, src0: int, src1: int) -> bytes:
-    """4-byte compact G16 FP32 fadd r<dst>, r<src0>, r<src1>."""
+    """4-byte compact G16 FP32 fadd r<dst>, r<src0>, r<src1>.
+
+    Short form of the 6-byte register fadd with the tail omitted (reads as 00 00).
+    It reads its sources from, and writes its destination to, the register file.
+    device_load results sit in the register cache until an ALU instruction whose
+    tail is `.. c0` commits the cache to the register file, so a compact fadd
+    placed directly after loads and before a device_store yields 0 (Entry 06).
+    """
     _check_reg(dst, "dst")
     _check_reg(src0, "src0", 63)
     _check_reg(src1, "src1", 63)
@@ -546,7 +558,13 @@ def _decode_one(data: bytes, off: int, end: int) -> Instruction:
         return Instruction(off, data[off:off + 4], "nop.zero", "", "4B zero barrier/pad")
 
     if rem >= 2 and b1 == 0x00 and b0 in (0x11, 0x22, 0x44, 0x46, 0x48, 0x60, 0x64, 0x68):
-        return Instruction(off, data[off:off + 2], "wait", f"0x{b0:02x}", "memory/uniform scoreboard wait")
+        if b0 == 0x60:
+            cmt = "scoreboard wait (standalone; optional in the GEMV loop, Entry 06)"
+        elif b0 in (0x11, 0x22):
+            cmt = "2-byte word right after a store/uniform load; role not isolated"
+        else:
+            cmt = "load suffix: last 2 bytes of the preceding device_load; must stay adjacent to it"
+        return Instruction(off, data[off:off + 2], "wait", f"0x{b0:02x}", cmt)
 
     if rem >= 4 and data[off:off + 4] == b"\x0e\x00\x00\x00":
         return Instruction(off, data[off:off + 4], "stop")

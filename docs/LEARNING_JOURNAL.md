@@ -26,6 +26,9 @@ The template is at the bottom. Copy it forward. Do not edit an old entry to matc
 | **MLX** | Apple's open-source array framework for Apple Silicon, used as our Metal-compiled speed benchmark. |
 | **PC** | Program Counter — the byte address of the current instruction; G16 branches store a signed displacement relative to their own address. |
 | **Carrier** | A Metal-compiled `.metallib` whose pipeline key and buffer layout a hand-assembled kernel reuses; only its `__TEXT,__text` bytes are replaced. |
+| **Register cache** | Fast copy of recently used GPRs. G16 `device_load` results land here; `device_store` reads the register file, so loaded values must be committed first. |
+| **Commit tail `.. c0`** | Tail of a 6-byte ALU instruction (for example `00 c0`, `80 c0`) that writes the result, and earlier cached load results, back to the register file. Tail `.. 00` does not. |
+| **Load suffix** | The 2-byte word (`44/46/48/64/68 00`) that ends a 14-byte G16 `device_load`. It must stay directly after the load. |
 
 ---
 
@@ -797,6 +800,138 @@ The round-trip `probe_add_const` (122 B) and `gemv_fp16_simd` (474 B) dumps are 
 Until now we edited a few instructions inside kernels that Metal had written. Now we write whole kernels as text. Each line names an instruction, and branches name a label instead of a byte offset. The assembler reads the file twice: first it counts bytes to learn where every label lands, then it writes the bytes and fills in each branch's distance to its label. We checked it by reassembling three of Metal's kernels, `probe_add_const`, `vec_add` and `gemv_fp16_simd`, and getting back exactly the same 122, 136 and 474 bytes, which then ran on the M4 Max with every element correct.
 
 Then we wrote a kernel Metal never produced: five arithmetic steps that add up to `+22.5`, with an early-exit branch to a label. It passed 4,096 of 4,096 exactly, and also passed when extra threads past the end of the buffer were dispatched. We also wrote a GEMV that drops Metal's scalar tail loop, 362 bytes against 474. It is correct when `K` is a multiple of 4 and wrong otherwise, and it is no faster than Metal's kernel. Two other experiments failed on the GPU: moving the memory waits hung it, and a 4-byte add in `vec_add` wrote zeros. The lesson is that the assembler can produce any bytes we ask for, so the device run is what decides whether those bytes are right.
+
+---
+
+## Entry 06 — Cracking the two Entry 05 mysteries: the compact `fadd` and the "wait" that is really part of the load
+
+**Date:** 2026-12-21
+**Machine:** Apple M4 Max, G16, macOS 27.2. `threadExecutionWidth` = 32. applegpu subtype = `0x000001d3`.
+**Phase:** Entry 05 follow-up (ISA mysteries)
+
+### Hypothesis
+
+Entry 05 left two failures unexplained:
+
+1. The 4-byte compact `fadd` `19 03 18 05` works inside the GEMV loop (`59 0b 18 0d`) but wrote zeros when it replaced the 6-byte `fadd` in `vec_add`.
+2. Moving the `68 00` / `48 00` "waits" away from the `device_load`s in the GEMV loop hung the GPU.
+
+The working hypothesis for (1) was that bit 6 (`0x40`) of byte 0 selects the form. It is wrong: that bit is part of the destination register number (`0x59` means `r5`, `0x19` means `r1`). Putting `59 03 18 05` into `vec_add` makes the add write `r5`, and the store of `r1` leaves the output buffer untouched (`-7` fill in the dump tool), which `agx-bench` reports as `gpu 0.0` because it zero-fills its output.
+
+### What we ran
+
+All runs on the M4 Max. GEMV probes ran with `agx-bench run --archive ... --warmup 0 --iters 1 --verify` under a 30 s alarm, alternating with the `gemv_fp16_hand_notail` control. Small probe kernels ran under `failOnBinaryArchiveMiss` in a dump tool (`build/phase5/dump/dump`) that fills the output with `-7.0`, so "never stored" (`-7`) is distinguishable from "stored 0". Probes and outputs are in `build/phase6/` (plus the earlier `build/phase5/m1`, `m2`).
+
+The probe kernel is `p_fadd_2regs` shape: `dst[tid] = src[tid] + src[tid+1]`, with `src[i] = i`, so the correct output is `2*tid + 1`. Element 4095 reads past the end of the buffer, so checks count 4095 in-bounds elements.
+
+### What the bytes and the numbers showed
+
+**Mystery 1: a load lands in the register cache, and only a later ALU instruction with tail `.. c0` commits it to the register file that `device_store` reads.**
+
+| Probe (after `device_load.f32x2 r1_r2`, `46 00`) | Bytes at the add | Stored value |
+| --- | --- | --- |
+| load, then store `r1` (no ALU) | `06 00 06 00 06 00` | `0` |
+| 6-byte `fadd r1, r1, r2` (Metal) | `19 03 1c 05 00 c0` | sum |
+| 6-byte `fadd`, tail `00 00` | `19 03 1c 05 00 00` | `0` |
+| compact `fadd` | `19 03 18 05` | `0` |
+| `fmul r3, r3, 1.0` (`.. 80 c0`), then store `r1` | `39 b1 15 07 80 c0` | `src[tid]` (the loaded value) |
+| `fmul.nolast r3, r3, 1.0` (`.. 80 00`), then store `r1` | `39 b1 15 07 80 00` | `0` |
+| `fmul r3, r3, 1.0` (`.. 80 c0`), then compact `fadd`, then store `r1` | `39 b1 15 07 80 c0 19 03 18 05` | **sum** |
+| `fmul r3, r3, 1.0`, then `fadd` tail `00 00`, then store `r1` | `39 b1 15 07 80 c0 19 03 1c 05 00 00` | **sum** |
+| compact `fadd`, then `fmul r3, r3, 1.0` (`.. 80 c0`), then store `r1` | `19 03 18 05 39 b1 15 07 80 c0` | `src[tid]`, not the sum |
+| compact `fadd`, then `fmul r1, r1, 1.0` (`.. 80 c0`), then store `r1` | `19 03 18 05 19 b1 15 03 80 c0` | `src[tid]`, not the sum |
+
+Reading: `device_store` reads the register file. A load writes the register cache, and an ALU instruction reads the cache, but its result reaches the register file only if its tail carries `c0`. The `c0` tail also commits earlier cached load results, even when the ALU writes an unrelated register (`r3`). The compact form is the 6-byte register `fadd` with the tail omitted, and an omitted tail reads as `00 00`: it reads its sources from the register file and does not commit anything. Right after loads, the register file still holds `0`, so the compact add computes `0 + 0`. Once a `.. c0` ALU has committed the loads, the same compact add computes the sum, and the store sees it. The 6-byte `00 c0` form reads the cache and commits its own result, which is why Metal uses it in `vec_add`.
+
+In the GEMV loop the compact `fadd r5, r5, r6` follows `fmul.f16`/`ffma.f16` instructions, and `r5` is zero-initialized by an ALU `mov`, so its operands are consistent with already being in the register file. Replacing it with the 6-byte form `59 0b 1c 0d 00 c0` gives `gpu 0.0`: that form also discards its sources from the cache after the last use, and `r5` is the loop accumulator that the next iteration reads (after the 6-byte `00 c0` form, a later ALU read of a source register `r2` returned 0, while after the compact form it returned `r2`). That part is consistent with the probes but was not isolated further.
+
+Full checks (`build/phase6/check`, 4096 threads, `failOnBinaryArchiveMiss`):
+
+- `p_c6` (6-byte `00 c0`): `mismatch=1 of 4096` (only element 4095, the out-of-bounds read)
+- `p_wb_c4` (`fmul r3` `80 c0` + compact): `mismatch=1 of 4096` (same single boundary element)
+- `p_wb_n6` (`fmul r3` `80 c0` + 6-byte `00 00`): `mismatch=1 of 4096`
+- `k_c4` (compact alone): `mismatch=4096 of 4096`, all zeros
+- `k_n6` (6-byte `00 00` alone): `mismatch=4096 of 4096`, all zeros
+
+`vec_add` itself, 4096 elements, `agx-bench ... --archive --verify` plus dump:
+
+- `va_ctl` `19 03 1c 05 00 c0`: `source: binary-archive failOnBinaryArchiveMiss`, `verify: pass (4096/4096 exact)`
+- `va_c4` `19 03 18 05 06 00`: `verify vec_add index 0: gpu 0.0 expected 1.0`, dump `zeros=4096 of 4096`
+- `va_n6` `19 03 1c 05 00 00`: same failure, dump `zeros=4096 of 4096`
+- `va_st` (three `06 00` nops, no add): dump `zeros=4096 of 4096`, so a store straight after loads already writes 0
+- `va_wb3_st` (`39 b1 15 07 80 c0`, no add): dump `[1]=0.001 [2]=0.002 ...`, the loaded `a[tid]`, so the commit makes loaded data visible to the store
+
+**Mystery 2: `68 00`, `48 00` and `46 00` are the last two bytes of the `device_load` in front of them, not separate waits.**
+
+Branch-fixed `nop` insertions in `gemv_fp16_hand_notail` (`build/phase5/m2/fx_nop_*`, each with its own control run passing `4096/4096`):
+
+| Insertion of `06 00` | Result |
+| --- | --- |
+| between `device_load A` and `68 00` | `kIOGPUCommandBufferCallbackErrorHang` |
+| between `68 00` and `device_load B` | `verify: pass (4096/4096 rows, max abs 0)` |
+| between `48 00` and `iadd` | `verify: pass (4096/4096 rows, max abs 0)` |
+| between `iadd` and `icmp.ext` | `verify: pass (4096/4096 rows, max abs 0)` |
+| between `60 00` and `fmul.f16` | `verify: pass (4096/4096 rows, max abs 0)` |
+
+Suffix edits in place (no size change), `build/phase6/s_*`, control `gemv_fp16_hand_notail` passes `4096/4096` before and after each:
+
+| Edit | Result |
+| --- | --- |
+| `68 00` -> `06 00` | wrong output, row 0 `gpu -0.171875 expected 192.75`, no hang |
+| `48 00` -> `06 00` | wrong output, row 0 `gpu 0.0 expected 192.75`, no hang |
+| `68 00` -> `48 00` | wrong output, row 1 `gpu 192.75 expected -127.375` |
+| `68 00` -> `60 00` | wrong output, row 0 `gpu -366.5 expected 192.75` |
+| `48 00` -> `68 00` | wrong output, row 0 `gpu 0.0 expected 192.75` |
+| `60 00` -> `06 00` (before `fmul.f16`) | `verify: pass (4096/4096 rows, max abs 0)` |
+| `60 00` -> `68 00` | `verify: pass (4096/4096 rows, max abs 0)` |
+
+`p_loop_add` (`src[i] = i`, loop sum), suffix `46 00` after `device_load.f32 r2`: replacing it with `06 00`, `60 00` or `68 00` gives all zeros; the control gives `[0]=32 [1]=34 [2]=36`.
+
+So the load is 14 bytes: 12 bytes plus a 2-byte suffix that depends on the load (`46` for the f32 loads, `68`/`48` for the two `half4` loads, `64`/`44` in the scalar tail). If the suffix is missing or changed, the load delivers wrong data but the instruction stream stays aligned. If anything is inserted between the load and its suffix, or the suffix is moved away, the decoder takes the next bytes as the suffix and the stream desynchronizes, which hangs the GPU. `60 00` is the real standalone scoreboard wait: it sits after `nop.zero`, away from any load, and the GEMV loop still passes with it removed. The words `11 00` (after stores) and `22 00` (after the constant-program uniform load) were not isolated.
+
+### Inputs, outputs & raw AGX hex machine code
+
+Probe input: `src[i] = float(i)`, output filled with `-7.0`. Expected `dst[tid] = 2*tid + 1`.
+
+```text
+k_c4     0x005a: 46 00                          wait/suffix
+         0x005c: 19 03 18 05                    fadd compact r1, r1, r2
+         0x0060: e7 00 54 02 01 00 21 00 ...    device_store r1        -> 0 0 0 0 ...
+
+p_wb_c4  0x005a: 46 00                          wait/suffix
+         0x005c: 39 b1 15 07 80 c0              fmul r3, r3, 1.0   (tail 80 c0 commits cache)
+         0x0062: 19 03 18 05                    fadd compact r1, r1, r2
+         0x0066: e7 00 54 02 01 00 21 00 ...    device_store r1        -> 1 3 5 7 ...
+
+GEMV loop
+         0x00ce: 67 00 24 0c 00 08 20 00 47 09 00 40  68 00   device_load.f16x4 r6_r7 + suffix
+         0x00dc: 67 00 44 14 01 08 20 00 47 09 00 40  48 00   device_load.f16x4 r10_r11 + suffix
+         0x00fc: 00 00 00 00  60 00                          nop.zero, scoreboard wait
+```
+
+### What surprised us
+
+- The compact `fadd` was never broken. The "zeros" came from the store reading a register file that the loads had not been committed to. Even a plain store right after a load writes 0.
+- `agx-bench` zero-fills outputs, so its `gpu 0.0` hid the difference between "stored 0" and "never stored". The `-7` fill in the dump tool exposed it.
+- An ALU on an unrelated register (`r3`) commits the loaded `r1` and `r2`.
+- The hang in `gemv_fp16_hand_sched` was a desynchronized instruction stream, not a scoreboard timing problem.
+- The `60 00` before `fmul.f16` in the GEMV loop is not needed for correctness at `4096x4096`.
+
+### Tool changes
+
+`tools/agx_isa.py`: the disassembly comment on `xx 00` words now distinguishes the standalone `60 00` wait from load suffixes (`44/46/48/64/68`), and the `encode_wait` / `encode_fadd_compact` docstrings record the Entry 06 rules. Mnemonics and encodings are unchanged, so all round trips stay byte-exact. `tests/test_agx_isa.py` adds 3 tests (40 total, all pass).
+
+### Glossary updates
+
+| Term | What it is & why it matters in `agx-zero` |
+| --- | --- |
+| **Register cache** | Fast copy of recently used GPRs. G16 `device_load` results land here; `device_store` reads the register file, so loaded values must be committed first. |
+| **Commit tail `.. c0`** | Tail of a 6-byte ALU instruction (for example `00 c0`, `80 c0`) that writes the result, and earlier cached load results, back to the register file. Tail `.. 00` does not. |
+| **Load suffix** | The 2-byte word (`44/46/48/64/68 00`) that ends a 14-byte G16 `device_load`. It must stay directly after the load. |
+
+### How to explain this in 60 seconds
+
+Think of two places a value can live: a fast register cache and the register file. Loads drop their data in the cache. ALU instructions can read the cache, but only an ALU whose tail ends in `c0` writes back to the register file, and the store reads the register file. The compact `fadd` has no tail, so it reads the register file. Put it right after loads and it adds zero plus zero; put any `c0` ALU before it and it adds the loaded values and the store sees the sum, 4095 of 4095 in-bounds elements. The second mystery: `68 00` is not a wait you can move. It is the tail of the load instruction. Put a `nop` between them and the GPU hangs; delete it and the kernel just computes the wrong answer. The real wait is `60 00`, and the GEMV loop passes without it.
 
 ---
 
